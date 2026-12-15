@@ -36,4 +36,17 @@ class MoveQualityClassifierTest {
         val premove = MoveQualityClassifier.findMatingPremove(pos)
         assertNotNull(premove)
     }
+
+    @Test
+    fun indirectPawnPushLeavingFriendlyPieceHangingClassifiesAsBrilliant() {
+        // White's Knight on c3 is attacked by Black's pawn on b4; instead of retreating Nc3,
+        // White pushes e4-e5!! leaving Nc3 hanging to open a decisive winning attack!
+        val pos = ChessPosition.fromFen("r1bq1rk1/2p2ppp/p1np1n2/8/1p2P3/2NB1N2/PPP2PPP/R1BQ1RK1 w - - 0 9")!!
+        val lines = listOf(
+            EngineLine(1, "e4e5", "e5", EvalScore(EvalType.CP, 320), depth = 14, pv = listOf("e4e5", "b4c3", "e5f6")),
+            EngineLine(2, "c3e2", "Ne2", EvalScore(EvalType.CP, 25), depth = 14, pv = listOf("c3e2"))
+        )
+        val (cat, _) = MoveQualityClassifier.classifyBestMoveQuality(pos, lines)
+        assertEquals("Pawn push leaving minor piece hanging with decisive eval gap must be BRILLIANT!", MoveCategory.BRILLIANT, cat)
+    }
 }

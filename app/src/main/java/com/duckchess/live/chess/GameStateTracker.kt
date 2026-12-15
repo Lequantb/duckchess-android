@@ -1,11 +1,13 @@
 package com.duckchess.live.chess
 
 import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * Tracks legal game state, reconciles noisy 1..4 ply board observations (with bitboard Hamming pruning),
  * protects both own-turn and opponent-turn lifted/dragged pieces and visual premoves,
- * repairs wrong side-to-move from 2-square highlights, and gates mid-game auto-resync safely.
+ * repairs wrong side-to-move from 2-square highlights (including Lichess castling),
+ * resolves mid-game ambiguous-turn syncs, and gates mid-game auto-resync safely.
  */
 class GameStateTracker {
     enum class Outcome {
@@ -44,12 +46,17 @@ class GameStateTracker {
     private var lastRejectedBoardFen: String? = null
     private var sameRejectedCount = 0
     private var sameRejectedSinceMs = 0L
+    private var turnAmbiguousAfterSync = false
+    private var pendingConfirmTargetBoardFen: String? = null
+    private var unconfirmedWobbleStreak = 0
+    private var rejectionsSinceConfirmCandidate = 0
 
     @Synchronized
     fun reset(pos: ChessPosition, lastMove: String? = null) {
         position = pos
         lastMoveUci = lastMove
         lastMoveSan = null
+        turnAmbiguousAfterSync = false
         clearRejectionState()
     }
 
@@ -63,7 +70,27 @@ class GameStateTracker {
         lastRejectedBoardFen = null
         sameRejectedCount = 0
         sameRejectedSinceMs = 0L
+        pendingConfirmTargetBoardFen = null
+        unconfirmedWobbleStreak = 0
+        rejectionsSinceConfirmCandidate = 0
     }
+
+    private fun recordRejection() {
+        stuckTicks++
+        rejectionsSinceConfirmCandidate++
+        if (rejectionsSinceConfirmCandidate >= 2) {
+            pendingConfirmTargetBoardFen = null
+            unconfirmedWobbleStreak = 0
+        }
+    }
+
+    private data class SearchNode(
+        val pos: ChessPosition,
+        val moves: List<ChessPosition.Move>,
+        val lastMovingPiece: Char = '.',
+        val usedCastling: Boolean = false,
+        val diff: Int = 0
+    )
 
     @Synchronized
     fun reconcilePiecePlacement(
@@ -104,29 +131,31 @@ class GameStateTracker {
         } else emptySet()
         val depthLimit = maxPlies.coerceIn(1, 4)
 
-        data class Node(val pos: ChessPosition, val moves: List<ChessPosition.Move>)
-
-        val startPos = position.withInferredHomeCastlingRights()
-        var frontier = listOf(Node(startPos, emptyList()))
-        val depth1Candidates = ArrayList<Node>()
-        var matches = ArrayList<Node>()
-        var fallbackShorterMatches: ArrayList<Node>? = null
-        var usedFuzzy = false
-
         // Helper: check whether 2-square highlight explicitly proves active side (position.whiteToMove) just moved last
         val activeSideHighlightedLast = run {
             if (highlightedSquares == null) false
             else {
                 val p1 = observed.pieceAt(highlightedSquares.first)
                 val p2 = observed.pieceAt(highlightedSquares.second)
-                if ((p1 == '.') == (p2 == '.')) false
-                else {
+                if ((p1 == '.') != (p2 == '.')) {
                     val occupiedPiece = if (p1 != '.') p1 else p2
                     occupiedPiece.isUpperCase() == position.whiteToMove
+                } else if (p1 == '.' && p2 == '.') {
+                    val castleSideWhite = inferLichessEmptyCastlingMoverIsWhite(observed, hlSet)
+                    castleSideWhite != null && castleSideWhite == position.whiteToMove
+                } else {
+                    false
                 }
             }
         }
 
+        var startPos = position
+        val depth1Candidates = ArrayList<SearchNode>()
+        var matches = ArrayList<SearchNode>()
+        var fallbackShorterMatches: ArrayList<SearchNode>? = null
+        var usedFuzzy = false
+
+        var frontier = listOf(SearchNode(startPos, emptyList()))
         for (depth in 1..depthLimit) {
             // Check 1-ply out-of-turn Visual Premove Preview BEFORE depth >= 3 so a fake 3-ply
             // triangulation (e.g. 1...Nf6 2.Nf3 Ng8) can never swallow a 1-ply premove preview!
@@ -144,12 +173,19 @@ class GameStateTracker {
             }
 
             val rem = depthLimit - depth
-            val nextFrontier = ArrayList<Node>()
-            val depthMatches = ArrayList<Node>()
+            val nextFrontier = ArrayList<SearchNode>()
+            val depthMatches = ArrayList<SearchNode>()
             for (parent in frontier) {
                 for (m in parent.pos.legalMoves()) {
+                    val movingPiece = parent.pos.pieceAt(m.from)
+                    val isCastle = isCastlingMove(movingPiece, m)
                     val nextPos = parent.pos.applyMove(m)
-                    val item = Node(nextPos, parent.moves + m)
+                    val item = SearchNode(
+                        pos = nextPos,
+                        moves = parent.moves + m,
+                        lastMovingPiece = movingPiece,
+                        usedCastling = parent.usedCastling || isCastle
+                    )
                     if (depth == 1) {
                         depth1Candidates.add(item)
                     }
@@ -163,11 +199,23 @@ class GameStateTracker {
                     }
                 }
             }
+
+            // When 1-ply normal turn finds no match:
+            // (a) If highlightedSquares matches a 1-ply legal move on the opposite turn, it is a REAL COMMITTED MOVE
+            //     (DuckVisionEngine already stripped coral-red/pink/blue premove tints) -> repair stale turn & advance!
+            // (b) If turnAmbiguousAfterSync is true (mid-game sync without highlights), accept a unique 1-ply legal
+            //     move on the opposite turn and clear turnAmbiguousAfterSync!
+            if (depth == 1 && depthMatches.isEmpty() && (hlSet.isNotEmpty() || turnAmbiguousAfterSync)) {
+                val oppResolved = tryResolveOppositeTurnOnePly(targetSig, hlSet)
+                if (oppResolved != null) {
+                    return oppResolved
+                }
+            }
+
             if (depthMatches.isNotEmpty()) {
                 if (hlSet.isNotEmpty()) {
                     val hlMatches = depthMatches.filter {
-                        val lm = it.moves.last()
-                        setOf(lm.from, lm.to) == hlSet
+                        highlightMatchesMove(it.moves.last(), it.lastMovingPiece, hlSet)
                     }
                     if (hlMatches.isNotEmpty()) {
                         matches = ArrayList(hlMatches)
@@ -201,6 +249,26 @@ class GameStateTracker {
             matches = fallbackShorterMatches
         }
 
+        // Fallback ONLY if normal position couldn't match an actual castling move due to missing castling rights
+        if (matches.isEmpty()) {
+            val inferredStart = position.withInferredHomeCastlingRights()
+            if (inferredStart.castlingMask != position.castlingMask) {
+                val castleFallbackMatches = searchCastlingFallbackExact(
+                    inferredStart = inferredStart,
+                    targetSig = targetSig,
+                    targetWhiteBb = targetWhiteBb,
+                    targetBlackBb = targetBlackBb,
+                    hlSet = hlSet,
+                    singleHighlightSquare = singleHighlightSquare,
+                    depthLimit = depthLimit
+                )
+                if (castleFallbackMatches.isNotEmpty()) {
+                    startPos = inferredStart
+                    matches = castleFallbackMatches
+                }
+            }
+        }
+
         // 2. Visual Premove Preview guard (Chess.com / Lichess mobile move the waiting player's piece on screen!)
         if (matches.isEmpty() && isQueuedPremovePreview(position, observed, targetSig, observedWhiteMask, observedBlackMask)) {
             clearRejectionState()
@@ -228,7 +296,7 @@ class GameStateTracker {
             val obsOccCount = java.lang.Long.bitCount(obsOcc)
 
             var bestDist = Int.MAX_VALUE
-            var bestList = ArrayList<Node>()
+            var bestList = ArrayList<SearchNode>()
             for (cand in depth1Candidates) {
                 val mv = cand.moves[0]
                 val fromBit = 1L shl mv.from
@@ -258,7 +326,7 @@ class GameStateTracker {
         }
 
         if (matches.isEmpty()) {
-            stuckTicks++
+            recordRejection()
             return ReconciliationResult(
                 Outcome.REJECTED,
                 position,
@@ -268,19 +336,37 @@ class GameStateTracker {
             )
         }
 
-        val unique = LinkedHashMap<String, Node>()
+        val unique = LinkedHashMap<String, SearchNode>()
         for (m in matches) {
             unique.putIfAbsent("${m.pos.boardFen()}|${m.pos.whiteToMove}|${m.pos.castlingMask}|${m.pos.epSquare}", m)
         }
         if (unique.size > 1) {
-            stuckTicks++
+            recordRejection()
             return ReconciliationResult(Outcome.AMBIGUOUS, position, lastMoveUci, lastMoveSan, "Có ${unique.size} thế cờ khớp")
         }
 
         val chosen = unique.values.first()
-        // Only fuzzy (1-mismatch) matches require a second confirmation frame;
+        val targetBoardFen = chosen.pos.boardFen()
+        val confirmedByTarget = pendingConfirmTargetBoardFen != null && pendingConfirmTargetBoardFen == targetBoardFen
+
+        // Only fuzzy (1-mismatch) matches require a second confirmation frame matching chosen.pos.boardFen();
         // exact 0-mismatch 1..4 ply legal moves commit immediately once motion has settled!
-        if (usedFuzzy && !allowFuzzyOrMultiPlyCommit) {
+        if (usedFuzzy && !allowFuzzyOrMultiPlyCommit && !confirmedByTarget) {
+            unconfirmedWobbleStreak++
+            if (unconfirmedWobbleStreak >= 6) {
+                pendingConfirmTargetBoardFen = null
+                unconfirmedWobbleStreak = 0
+                recordRejection()
+                return ReconciliationResult(
+                    Outcome.REJECTED,
+                    position,
+                    lastMoveUci,
+                    lastMoveSan,
+                    detail = "Nhiễu kéo dài ($stuckTicks)"
+                )
+            }
+            pendingConfirmTargetBoardFen = targetBoardFen
+            rejectionsSinceConfirmCandidate = 0
             return ReconciliationResult(
                 Outcome.UNCHANGED,
                 position,
@@ -293,24 +379,7 @@ class GameStateTracker {
             )
         }
 
-        var cur = startPos
-        var lastSan = ""
-        for (mv in chosen.moves) {
-            lastSan = cur.toSan(mv)
-            cur = cur.applyMove(mv)
-        }
-        position = cur
-        lastMoveUci = chosen.moves.last().uci()
-        lastMoveSan = lastSan
-        clearRejectionState()
-        return ReconciliationResult(
-            Outcome.ADVANCED,
-            position,
-            lastMoveUci,
-            lastMoveSan,
-            plyCount = chosen.moves.size,
-            wasFuzzy = usedFuzzy
-        )
+        return commitChosenNode(startPos, chosen, highlightedSquares, hlSet, usedFuzzy)
     }
 
     @Synchronized
@@ -348,14 +417,12 @@ class GameStateTracker {
         }
 
         val hlSet = if (highlightedSquares != null) setOf(highlightedSquares.first, highlightedSquares.second) else emptySet()
-        data class Node(val pos: ChessPosition, val moves: List<ChessPosition.Move>, val diff: Int)
-
         val depthLimit = maxPlies.coerceIn(1, 4)
-        val startPos = position.withInferredHomeCastlingRights()
-        var frontier = listOf(Node(startPos, emptyList(), 64))
-        var bestExact = ArrayList<Node>()
-        var fallbackShorterExact: ArrayList<Node>? = null
-        var bestFuzzy = ArrayList<Node>()
+        var startPos = position
+        var frontier = listOf(SearchNode(startPos, emptyList(), diff = 64))
+        var bestExact = ArrayList<SearchNode>()
+        var fallbackShorterExact: ArrayList<SearchNode>? = null
+        var bestFuzzy = ArrayList<SearchNode>()
         var bestFuzzyDiff = Int.MAX_VALUE
 
         val activeSideBitboardHighlightedLast = run {
@@ -365,10 +432,14 @@ class GameStateTracker {
                 val b2 = 1L shl highlightedSquares.second
                 val occ1 = (obsOcc and b1) != 0L
                 val occ2 = (obsOcc and b2) != 0L
-                if (occ1 == occ2) false
-                else {
+                if (occ1 != occ2) {
                     val dstBit = if (occ1) b1 else b2
                     (obsMoverMask and dstBit) != 0L
+                } else if (!occ1 && !occ2) {
+                    val castleSideWhite = inferLichessEmptyCastlingBitboardsMoverIsWhite(whiteMask, blackMask, hlSet)
+                    castleSideWhite != null && castleSideWhite == position.whiteToMove
+                } else {
+                    false
                 }
             }
         }
@@ -388,14 +459,22 @@ class GameStateTracker {
             }
 
             val rem = depthLimit - depth
-            val nextFrontier = ArrayList<Node>()
-            val depthExact = ArrayList<Node>()
+            val nextFrontier = ArrayList<SearchNode>()
+            val depthExact = ArrayList<SearchNode>()
             for (parent in frontier) {
                 for (m in parent.pos.legalMoves()) {
+                    val movingPiece = parent.pos.pieceAt(m.from)
+                    val isCastle = isCastlingMove(movingPiece, m)
                     val nextPos = parent.pos.applyMove(m)
                     val diff = java.lang.Long.bitCount(nextPos.whiteBitboard xor whiteMask) +
                         java.lang.Long.bitCount(nextPos.blackBitboard xor blackMask)
-                    val node = Node(nextPos, parent.moves + m, diff)
+                    val node = SearchNode(
+                        pos = nextPos,
+                        moves = parent.moves + m,
+                        lastMovingPiece = movingPiece,
+                        usedCastling = parent.usedCastling || isCastle,
+                        diff = diff
+                    )
                     if (diff == 0) {
                         depthExact.add(node)
                     } else {
@@ -418,9 +497,17 @@ class GameStateTracker {
                     }
                 }
             }
+
+            if (depth == 1 && depthExact.isEmpty() && (hlSet.isNotEmpty() || turnAmbiguousAfterSync)) {
+                val oppResolved = tryResolveOppositeTurnOnePlyBitboards(whiteMask, blackMask, hlSet)
+                if (oppResolved != null) {
+                    return oppResolved
+                }
+            }
+
             if (depthExact.isNotEmpty()) {
                 if (hlSet.isNotEmpty()) {
-                    val hl = depthExact.filter { setOf(it.moves.last().from, it.moves.last().to) == hlSet }
+                    val hl = depthExact.filter { highlightMatchesMove(it.moves.last(), it.lastMovingPiece, hlSet) }
                     if (hl.isNotEmpty()) {
                         bestExact = ArrayList(hl)
                         break
@@ -450,6 +537,24 @@ class GameStateTracker {
             bestExact = fallbackShorterExact
         }
 
+        if (bestExact.isEmpty()) {
+            val inferredStart = position.withInferredHomeCastlingRights()
+            if (inferredStart.castlingMask != position.castlingMask) {
+                val castleBitboardMatches = searchCastlingFallbackBitboards(
+                    inferredStart = inferredStart,
+                    whiteMask = whiteMask,
+                    blackMask = blackMask,
+                    hlSet = hlSet,
+                    singleHighlightSquare = singleHighlightSquare,
+                    depthLimit = depthLimit
+                )
+                if (castleBitboardMatches.isNotEmpty()) {
+                    startPos = inferredStart
+                    bestExact = castleBitboardMatches
+                }
+            }
+        }
+
         // Visual Premove Preview check on bitboards
         if (bestExact.isEmpty() && bestFuzzy.isEmpty() && isQueuedPremoveBitboards(position, whiteMask, blackMask)) {
             clearRejectionState()
@@ -459,19 +564,34 @@ class GameStateTracker {
         val usedFuzzy = bestExact.isEmpty()
         val chosenList = if (bestExact.isNotEmpty()) bestExact else bestFuzzy
         if (chosenList.isEmpty()) {
-            stuckTicks++
+            recordRejection()
             return ReconciliationResult(Outcome.REJECTED, position, lastMoveUci, lastMoveSan)
         }
-        val unique = LinkedHashMap<String, Node>()
-        for (n in chosenList) {
+
+        // Collapse promotion siblings (q, r, b, n) on the exact same (from, to) sequence by preferring Queen 'q'
+        val collapsedPromotions = collapseBitboardPromotionCandidates(chosenList)
+        val unique = LinkedHashMap<String, SearchNode>()
+        for (n in collapsedPromotions) {
             unique.putIfAbsent("${n.pos.boardFen()}|${n.pos.whiteToMove}", n)
         }
         if (unique.size > 1) {
-            stuckTicks++
+            recordRejection()
             return ReconciliationResult(Outcome.AMBIGUOUS, position, lastMoveUci, lastMoveSan)
         }
         val chosen = unique.values.first()
-        if (usedFuzzy && !allowFuzzyOrMultiPlyCommit) {
+        val targetBoardFen = chosen.pos.boardFen()
+        val confirmedByTarget = pendingConfirmTargetBoardFen != null && pendingConfirmTargetBoardFen == targetBoardFen
+
+        if (usedFuzzy && !allowFuzzyOrMultiPlyCommit && !confirmedByTarget) {
+            unconfirmedWobbleStreak++
+            if (unconfirmedWobbleStreak >= 6) {
+                pendingConfirmTargetBoardFen = null
+                unconfirmedWobbleStreak = 0
+                recordRejection()
+                return ReconciliationResult(Outcome.REJECTED, position, lastMoveUci, lastMoveSan)
+            }
+            pendingConfirmTargetBoardFen = targetBoardFen
+            rejectionsSinceConfirmCandidate = 0
             return ReconciliationResult(
                 Outcome.UNCHANGED,
                 position,
@@ -482,16 +602,78 @@ class GameStateTracker {
                 needsSecondConfirmation = true
             )
         }
+
+        return commitChosenNode(startPos, chosen, highlightedSquares, hlSet, usedFuzzy)
+    }
+
+    private fun commitChosenNode(
+        startPos: ChessPosition,
+        chosen: SearchNode,
+        highlightedSquares: Pair<Int, Int>?,
+        hlSet: Set<Int>,
+        usedFuzzy: Boolean
+    ): ReconciliationResult {
+        val originalCastlingMask = position.castlingMask
         var cur = startPos
         var lastSan = ""
+        var whiteCastled = false
+        var blackCastled = false
         for (mv in chosen.moves) {
+            val movingPiece = cur.pieceAt(mv.from)
+            if (isCastlingMove(movingPiece, mv)) {
+                if (movingPiece == 'K') whiteCastled = true
+                if (movingPiece == 'k') blackCastled = true
+            }
             lastSan = cur.toSan(mv)
             cur = cur.applyMove(mv)
         }
+
+        // Ensure fallback home-castling inference never re-grants lost castling rights to a side that didn't castle
+        if (startPos.castlingMask != originalCastlingMask) {
+            var allowedMask = originalCastlingMask
+            if (whiteCastled) allowedMask = allowedMask or (ChessPosition.CASTLE_WK or ChessPosition.CASTLE_WQ)
+            if (blackCastled) allowedMask = allowedMask or (ChessPosition.CASTLE_BK or ChessPosition.CASTLE_BQ)
+            val cleanCastleMask = cur.castlingMask and allowedMask
+            if (cleanCastleMask != cur.castlingMask) {
+                cur = rebuildWithCastlingMask(cur, cleanCastleMask)
+            }
+        }
+
         position = cur
         lastMoveUci = chosen.moves.last().uci()
         lastMoveSan = lastSan
+        turnAmbiguousAfterSync = false
         clearRejectionState()
+
+        // Fix #10 (fallbackShorterMatches out-of-order 2-ply swallow):
+        // If a 2-ply [m1, m2] match committed where highlightedSquares clearly belongs to m1
+        // (empty m1.from + m1's piece color still sitting on m1.to, while m2 moved a different piece and is NOT highlighted),
+        // repair position.whiteToMove via correctTurnFromHighlight so we are never left inverted on "Chờ đối thủ"!
+        if (chosen.moves.size == 2 && highlightedSquares != null) {
+            val m1 = chosen.moves[0]
+            val m2 = chosen.moves[1]
+            val m1MovingPiece = startPos.pieceAt(m1.from)
+            val m1IsWhite = startPos.whiteToMove
+            val afterM1 = startPos.applyMove(m1)
+            val m2MovingPiece = afterM1.pieceAt(m2.from)
+            val m1MatchesHl = highlightMatchesMove(m1, m1MovingPiece, hlSet)
+            val m2MatchesHl = highlightMatchesMove(m2, m2MovingPiece, hlSet)
+            val m1OriginEmpty = position.pieceAt(m1.from) == '.'
+            val m1DestPiece = position.pieceAt(m1.to)
+            val m1ColorStillOnDest = m1DestPiece != '.' && m1DestPiece.isUpperCase() == m1IsWhite
+            val m2MovedDifferentPiece = m2.from != m1.to && m2.to != m1.to
+            if (m1MatchesHl && !m2MatchesHl && m1OriginEmpty && m1ColorStillOnDest && m2MovedDifferentPiece) {
+                if (correctTurnFromHighlight(highlightedSquares)) {
+                    val reorderedAfterM2 = startPos.withTurn(!m1IsWhite).applyMove(m2)
+                    val m1InOrder = reorderedAfterM2.parseUciMove(m1.uci())
+                    if (m1InOrder != null) {
+                        lastMoveUci = m1InOrder.uci()
+                        lastMoveSan = reorderedAfterM2.toSan(m1InOrder)
+                    }
+                }
+            }
+        }
+
         return ReconciliationResult(
             Outcome.ADVANCED,
             position,
@@ -502,34 +684,399 @@ class GameStateTracker {
         )
     }
 
+    private fun tryResolveOppositeTurnOnePly(
+        targetSig: LongArray,
+        hlSet: Set<Int>
+    ): ReconciliationResult? {
+        val oppTurn = !position.whiteToMove
+        val oppBase = position.withTurn(oppTurn)
+        if (!oppBase.isValid()) return null
+
+        val candidates = ArrayList<Pair<ChessPosition, ChessPosition.Move>>()
+        for (m in oppBase.legalMoves()) {
+            val after = oppBase.applyMove(m)
+            if (placementTuple(after).contentEquals(targetSig)) {
+                candidates.add(oppBase to m)
+            }
+        }
+        if (candidates.isEmpty()) {
+            val oppInferred = position.withInferredHomeCastlingRights().withTurn(oppTurn)
+            if (oppInferred.castlingMask != oppBase.castlingMask && oppInferred.isValid()) {
+                for (m in oppInferred.legalMoves()) {
+                    val movingPiece = oppInferred.pieceAt(m.from)
+                    if (!isCastlingMove(movingPiece, m)) continue
+                    val after = oppInferred.applyMove(m)
+                    if (placementTuple(after).contentEquals(targetSig)) {
+                        candidates.add(oppInferred to m)
+                    }
+                }
+            }
+        }
+        if (candidates.isEmpty()) return null
+
+        if (hlSet.isNotEmpty()) {
+            val hlMatched = candidates.filter { (start, mv) ->
+                highlightMatchesMove(mv, start.pieceAt(mv.from), hlSet)
+            }
+            val uniqueHl = LinkedHashMap<String, Pair<ChessPosition, ChessPosition.Move>>()
+            for (pair in hlMatched) {
+                val after = pair.first.applyMove(pair.second)
+                uniqueHl.putIfAbsent(after.boardFen(), pair)
+            }
+            if (uniqueHl.size == 1) {
+                val (start, mv) = uniqueHl.values.first()
+                val node = SearchNode(
+                    pos = start.applyMove(mv),
+                    moves = listOf(mv),
+                    lastMovingPiece = start.pieceAt(mv.from),
+                    usedCastling = isCastlingMove(start.pieceAt(mv.from), mv)
+                )
+                return commitChosenNode(start, node, null, emptySet(), usedFuzzy = false)
+            }
+        }
+
+        if (turnAmbiguousAfterSync) {
+            val uniqueOpp = LinkedHashMap<String, Pair<ChessPosition, ChessPosition.Move>>()
+            for (pair in candidates) {
+                val after = pair.first.applyMove(pair.second)
+                uniqueOpp.putIfAbsent(after.boardFen(), pair)
+            }
+            if (uniqueOpp.size == 1) {
+                val (start, mv) = uniqueOpp.values.first()
+                val node = SearchNode(
+                    pos = start.applyMove(mv),
+                    moves = listOf(mv),
+                    lastMovingPiece = start.pieceAt(mv.from),
+                    usedCastling = isCastlingMove(start.pieceAt(mv.from), mv)
+                )
+                return commitChosenNode(start, node, null, emptySet(), usedFuzzy = false)
+            }
+        }
+        return null
+    }
+
+    private fun tryResolveOppositeTurnOnePlyBitboards(
+        whiteMask: Long,
+        blackMask: Long,
+        hlSet: Set<Int>
+    ): ReconciliationResult? {
+        val oppTurn = !position.whiteToMove
+        val oppBase = position.withTurn(oppTurn)
+        if (!oppBase.isValid()) return null
+
+        val rawNodes = ArrayList<Pair<ChessPosition, SearchNode>>()
+        for (m in oppBase.legalMoves()) {
+            val movingPiece = oppBase.pieceAt(m.from)
+            val after = oppBase.applyMove(m)
+            if (after.whiteBitboard == whiteMask && after.blackBitboard == blackMask) {
+                rawNodes.add(
+                    oppBase to SearchNode(
+                        pos = after,
+                        moves = listOf(m),
+                        lastMovingPiece = movingPiece,
+                        usedCastling = isCastlingMove(movingPiece, m)
+                    )
+                )
+            }
+        }
+        if (rawNodes.isEmpty()) {
+            val oppInferred = position.withInferredHomeCastlingRights().withTurn(oppTurn)
+            if (oppInferred.castlingMask != oppBase.castlingMask && oppInferred.isValid()) {
+                for (m in oppInferred.legalMoves()) {
+                    val movingPiece = oppInferred.pieceAt(m.from)
+                    if (!isCastlingMove(movingPiece, m)) continue
+                    val after = oppInferred.applyMove(m)
+                    if (after.whiteBitboard == whiteMask && after.blackBitboard == blackMask) {
+                        rawNodes.add(
+                            oppInferred to SearchNode(
+                                pos = after,
+                                moves = listOf(m),
+                                lastMovingPiece = movingPiece,
+                                usedCastling = true
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        if (rawNodes.isEmpty()) return null
+
+        if (hlSet.isNotEmpty()) {
+            val hlPairs = rawNodes.filter { (_, node) ->
+                highlightMatchesMove(node.moves[0], node.lastMovingPiece, hlSet)
+            }
+            val collapsed = collapsePairedPromotionCandidates(hlPairs)
+            if (collapsed.size == 1) {
+                val (start, node) = collapsed[0]
+                return commitChosenNode(start, node, null, emptySet(), usedFuzzy = false)
+            }
+        }
+
+        if (turnAmbiguousAfterSync) {
+            val collapsed = collapsePairedPromotionCandidates(rawNodes)
+            if (collapsed.size == 1) {
+                val (start, node) = collapsed[0]
+                return commitChosenNode(start, node, null, emptySet(), usedFuzzy = false)
+            }
+        }
+        return null
+    }
+
+    private fun searchCastlingFallbackExact(
+        inferredStart: ChessPosition,
+        targetSig: LongArray,
+        targetWhiteBb: Long,
+        targetBlackBb: Long,
+        hlSet: Set<Int>,
+        singleHighlightSquare: Int?,
+        depthLimit: Int
+    ): ArrayList<SearchNode> {
+        var frontier = listOf(SearchNode(inferredStart, emptyList()))
+        var fallbackShorter: ArrayList<SearchNode>? = null
+        for (depth in 1..depthLimit) {
+            val rem = depthLimit - depth
+            val nextFrontier = ArrayList<SearchNode>()
+            val depthCastleMatches = ArrayList<SearchNode>()
+            for (parent in frontier) {
+                for (m in parent.pos.legalMoves()) {
+                    val movingPiece = parent.pos.pieceAt(m.from)
+                    val isCastle = isCastlingMove(movingPiece, m)
+                    val nextPos = parent.pos.applyMove(m)
+                    val usedCastle = parent.usedCastling || isCastle
+                    val item = SearchNode(nextPos, parent.moves + m, movingPiece, usedCastle)
+                    val armyDiff = java.lang.Long.bitCount(nextPos.whiteBitboard xor targetWhiteBb) +
+                        java.lang.Long.bitCount(nextPos.blackBitboard xor targetBlackBb)
+                    if (usedCastle && armyDiff == 0 && placementTuple(nextPos).contentEquals(targetSig)) {
+                        depthCastleMatches.add(item)
+                    } else if (rem > 0 && armyDiff <= 4 * rem && nextFrontier.size < 4500) {
+                        nextFrontier.add(item)
+                    }
+                }
+            }
+            if (depthCastleMatches.isNotEmpty()) {
+                if (hlSet.isNotEmpty()) {
+                    val hl = depthCastleMatches.filter { highlightMatchesMove(it.moves.last(), it.lastMovingPiece, hlSet) }
+                    if (hl.isNotEmpty()) return ArrayList(hl)
+                    if (depth < depthLimit && nextFrontier.isNotEmpty()) {
+                        if (fallbackShorter == null) fallbackShorter = depthCastleMatches
+                        frontier = nextFrontier
+                        continue
+                    }
+                } else if (singleHighlightSquare != null && depthCastleMatches.size > 1) {
+                    val shl = depthCastleMatches.filter {
+                        val lm = it.moves.last()
+                        lm.from == singleHighlightSquare || lm.to == singleHighlightSquare
+                    }
+                    if (shl.isNotEmpty()) return ArrayList(shl)
+                }
+                return depthCastleMatches
+            }
+            frontier = nextFrontier
+            if (frontier.isEmpty()) break
+        }
+        return fallbackShorter ?: ArrayList()
+    }
+
+    private fun searchCastlingFallbackBitboards(
+        inferredStart: ChessPosition,
+        whiteMask: Long,
+        blackMask: Long,
+        hlSet: Set<Int>,
+        singleHighlightSquare: Int?,
+        depthLimit: Int
+    ): ArrayList<SearchNode> {
+        var frontier = listOf(SearchNode(inferredStart, emptyList(), diff = 64))
+        var fallbackShorter: ArrayList<SearchNode>? = null
+        for (depth in 1..depthLimit) {
+            val rem = depthLimit - depth
+            val nextFrontier = ArrayList<SearchNode>()
+            val depthCastleMatches = ArrayList<SearchNode>()
+            for (parent in frontier) {
+                for (m in parent.pos.legalMoves()) {
+                    val movingPiece = parent.pos.pieceAt(m.from)
+                    val isCastle = isCastlingMove(movingPiece, m)
+                    val nextPos = parent.pos.applyMove(m)
+                    val usedCastle = parent.usedCastling || isCastle
+                    val diff = java.lang.Long.bitCount(nextPos.whiteBitboard xor whiteMask) +
+                        java.lang.Long.bitCount(nextPos.blackBitboard xor blackMask)
+                    val item = SearchNode(nextPos, parent.moves + m, movingPiece, usedCastle, diff)
+                    if (usedCastle && diff == 0) {
+                        depthCastleMatches.add(item)
+                    } else if (rem > 0 && diff <= 4 * rem && nextFrontier.size < 4000) {
+                        nextFrontier.add(item)
+                    }
+                }
+            }
+            if (depthCastleMatches.isNotEmpty()) {
+                if (hlSet.isNotEmpty()) {
+                    val hl = depthCastleMatches.filter { highlightMatchesMove(it.moves.last(), it.lastMovingPiece, hlSet) }
+                    if (hl.isNotEmpty()) return ArrayList(hl)
+                    if (depth < depthLimit && nextFrontier.isNotEmpty()) {
+                        if (fallbackShorter == null) fallbackShorter = depthCastleMatches
+                        frontier = nextFrontier
+                        continue
+                    }
+                } else if (singleHighlightSquare != null && depthCastleMatches.size > 1) {
+                    val shl = depthCastleMatches.filter {
+                        val lm = it.moves.last()
+                        lm.from == singleHighlightSquare || lm.to == singleHighlightSquare
+                    }
+                    if (shl.isNotEmpty()) return ArrayList(shl)
+                }
+                return depthCastleMatches
+            }
+            frontier = nextFrontier
+            if (frontier.isEmpty()) break
+        }
+        return fallbackShorter ?: ArrayList()
+    }
+
+    private fun collapseBitboardPromotionCandidates(nodes: List<SearchNode>): List<SearchNode> {
+        if (nodes.size <= 1) return nodes
+        val byCoordPath = LinkedHashMap<List<Int>, MutableList<SearchNode>>()
+        for (n in nodes) {
+            val coordKey = n.moves.map { (it.from shl 6) or it.to }
+            byCoordPath.getOrPut(coordKey) { ArrayList(4) }.add(n)
+        }
+        val collapsed = ArrayList<SearchNode>(byCoordPath.size)
+        for (group in byCoordPath.values) {
+            val preferred = group.firstOrNull { cand ->
+                cand.moves.all { it.promotion == '\u0000' || it.promotion == 'q' }
+            } ?: group.first()
+            collapsed.add(preferred)
+        }
+        return collapsed
+    }
+
+    private fun collapsePairedPromotionCandidates(
+        pairs: List<Pair<ChessPosition, SearchNode>>
+    ): List<Pair<ChessPosition, SearchNode>> {
+        if (pairs.size <= 1) return pairs
+        val byCoordPath = LinkedHashMap<List<Int>, MutableList<Pair<ChessPosition, SearchNode>>>()
+        for (p in pairs) {
+            val coordKey = p.second.moves.map { (it.from shl 6) or it.to }
+            byCoordPath.getOrPut(coordKey) { ArrayList(4) }.add(p)
+        }
+        val dedup = LinkedHashMap<String, Pair<ChessPosition, SearchNode>>()
+        for (group in byCoordPath.values) {
+            val preferred = group.firstOrNull { (_, cand) ->
+                cand.moves.all { it.promotion == '\u0000' || it.promotion == 'q' }
+            } ?: group.first()
+            dedup.putIfAbsent("${preferred.second.pos.boardFen()}|${preferred.second.pos.whiteToMove}", preferred)
+        }
+        return dedup.values.toList()
+    }
+
     /**
-     * Port of Desktop GameState.correct_turn_from_highlight (worker.py lines 1004-1049):
-     * If all 64 pieces match current position, verify whether a clear 2-square last-move highlight
-     * (1 empty origin + 1 occupied destination matching piece geometry) proves side-to-move was flipped.
+     * Port of Desktop GameState.correct_turn_from_highlight (worker.py lines 1004-1049), upgraded for:
+     * - Ray-clear move geometry check (never tricked by blocked B/R/Q rays or pawn mid-squares)
+     * - Lichess 2-empty-square castling highlights (e1+h1, e1+a1, e8+h8, e8+a8)
+     * - Single empty origin highlight disambiguation when strictly one army could have vacated it.
      */
     @Synchronized
-    fun correctTurnFromHighlight(highlightedSquares: Pair<Int, Int>?): Boolean {
-        if (highlightedSquares == null) return false
-        val s1 = highlightedSquares.first
-        val s2 = highlightedSquares.second
-        val p1 = position.pieceAt(s1)
-        val p2 = position.pieceAt(s2)
-        if ((p1 == '.') == (p2 == '.')) return false
-
-        val src = if (p1 == '.') s1 else s2
-        val dst = if (p1 == '.') s2 else s1
-        val movedPiece = position.pieceAt(dst)
-        if (!ChessPosition.matchesMoveGeometry(movedPiece, src, dst)) return false
-
-        val expectedWhiteToMove = !movedPiece.isUpperCase()
-        if (expectedWhiteToMove == position.whiteToMove) return false
-
-        val turnChar = if (expectedWhiteToMove) "w" else "b"
-        val castleStr = ChessPosition.inferHomeCastlingFen(position.board)
+    @JvmOverloads
+    fun correctTurnFromHighlight(
+        highlightedSquares: Pair<Int, Int>?,
+        singleHighlightSquare: Int? = null
+    ): Boolean {
+        var expectedWhiteToMove: Boolean? = null
+        var inferredUci: String? = null
         var epName = "-"
-        if (movedPiece.lowercaseChar() == 'p' && (src and 7) == (dst and 7) && abs((src shr 3) - (dst shr 3)) == 2) {
-            epName = ChessPosition.squareName((src + dst) ushr 1)
+        var clearWhiteCastle = false
+        var clearBlackCastle = false
+
+        if (highlightedSquares != null) {
+            val s1 = highlightedSquares.first
+            val s2 = highlightedSquares.second
+            if (s1 in 0..63 && s2 in 0..63 && s1 != s2) {
+                val p1 = position.pieceAt(s1)
+                val p2 = position.pieceAt(s2)
+                if (p1 == '.' && p2 == '.') {
+                    val pairSet = setOf(s1, s2)
+                    when {
+                        pairSet == setOf(60, 63) && position.pieceAt(62) == 'k' && position.pieceAt(61) == 'r' -> {
+                            expectedWhiteToMove = true
+                            inferredUci = "e8g8"
+                            clearBlackCastle = true
+                        }
+                        pairSet == setOf(60, 56) && position.pieceAt(58) == 'k' && position.pieceAt(59) == 'r' -> {
+                            expectedWhiteToMove = true
+                            inferredUci = "e8c8"
+                            clearBlackCastle = true
+                        }
+                        pairSet == setOf(4, 7) && position.pieceAt(6) == 'K' && position.pieceAt(5) == 'R' -> {
+                            expectedWhiteToMove = false
+                            inferredUci = "e1g1"
+                            clearWhiteCastle = true
+                        }
+                        pairSet == setOf(4, 0) && position.pieceAt(2) == 'K' && position.pieceAt(3) == 'R' -> {
+                            expectedWhiteToMove = false
+                            inferredUci = "e1c1"
+                            clearWhiteCastle = true
+                        }
+                    }
+                } else if ((p1 == '.') != (p2 == '.')) {
+                    val src = if (p1 == '.') s1 else s2
+                    val dst = if (p1 == '.') s2 else s1
+                    val movedPiece = position.pieceAt(dst)
+                    if (position.matchesMoveGeometry(src, dst, movedPiece)) {
+                        expectedWhiteToMove = !movedPiece.isUpperCase()
+                        inferredUci = "${ChessPosition.squareName(src)}${ChessPosition.squareName(dst)}"
+                        if (movedPiece == 'K') clearWhiteCastle = true
+                        if (movedPiece == 'k') clearBlackCastle = true
+                        if (movedPiece.lowercaseChar() == 'p' && (src and 7) == (dst and 7) && abs((src shr 3) - (dst shr 3)) == 2) {
+                            epName = ChessPosition.squareName((src + dst) ushr 1)
+                        }
+                    }
+                }
+            }
         }
+
+        if (expectedWhiteToMove == null && singleHighlightSquare != null && singleHighlightSquare in 0..63) {
+            if (position.pieceAt(singleHighlightSquare) == '.') {
+                var whiteCandidateDst = -1
+                var whiteCount = 0
+                var blackCandidateDst = -1
+                var blackCount = 0
+                for (dst in 0 until 64) {
+                    val piece = position.pieceAt(dst)
+                    if (piece == '.') continue
+                    if (position.matchesMoveGeometry(singleHighlightSquare, dst, piece)) {
+                        if (piece.isUpperCase()) {
+                            whiteCount++
+                            whiteCandidateDst = dst
+                        } else {
+                            blackCount++
+                            blackCandidateDst = dst
+                        }
+                    }
+                }
+                if (whiteCount > 0 && blackCount == 0) {
+                    expectedWhiteToMove = false
+                    if (whiteCount == 1) {
+                        inferredUci = "${ChessPosition.squareName(singleHighlightSquare)}${ChessPosition.squareName(whiteCandidateDst)}"
+                    }
+                } else if (blackCount > 0 && whiteCount == 0) {
+                    expectedWhiteToMove = true
+                    if (blackCount == 1) {
+                        inferredUci = "${ChessPosition.squareName(singleHighlightSquare)}${ChessPosition.squareName(blackCandidateDst)}"
+                    }
+                }
+            }
+        }
+
+        val nextTurn = expectedWhiteToMove ?: return false
+        if (nextTurn == position.whiteToMove) {
+            turnAmbiguousAfterSync = false
+            return false
+        }
+
+        var nextCastleMask = position.castlingMask
+        if (clearWhiteCastle) nextCastleMask = nextCastleMask and (ChessPosition.CASTLE_WK or ChessPosition.CASTLE_WQ).inv()
+        if (clearBlackCastle) nextCastleMask = nextCastleMask and (ChessPosition.CASTLE_BK or ChessPosition.CASTLE_BQ).inv()
+
+        val turnChar = if (nextTurn) "w" else "b"
+        val castleStr = formatCastlingMask(nextCastleMask)
         val bfen = position.boardFen()
         var repaired = ChessPosition.fromFen("$bfen $turnChar $castleStr $epName 0 ${position.fullmoveNumber}")
         if (repaired == null || !repaired.isValid()) {
@@ -538,8 +1085,11 @@ class GameStateTracker {
         if (repaired == null || !repaired.isValid()) return false
 
         position = repaired
-        lastMoveUci = "${ChessPosition.squareName(src)}${ChessPosition.squareName(dst)}"
+        if (inferredUci != null) {
+            lastMoveUci = inferredUci
+        }
         lastMoveSan = null
+        turnAmbiguousAfterSync = false
         clearRejectionState()
         return true
     }
@@ -568,9 +1118,21 @@ class GameStateTracker {
     }
 
     @Synchronized
-    fun resyncPiecePlacement(boardFen: String, whiteToMove: Boolean, lastMove: String? = null): Boolean {
+    @JvmOverloads
+    fun resyncPiecePlacement(
+        boardFen: String,
+        whiteToMove: Boolean,
+        lastMove: String? = null,
+        turnAmbiguous: Boolean = false
+    ): Boolean {
         val observed = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return false
         val castleStr = ChessPosition.inferHomeCastlingFen(observed.board)
+        val totalPieces = java.lang.Long.bitCount(observed.occupiedBitboard)
+        val estimatedFullmove = if (boardFen == ChessPosition.STARTING_BOARD_FEN) {
+            1
+        } else {
+            max(2, 1 + (32 - totalPieces))
+        }
 
         for (candidateTurn in listOf(whiteToMove, !whiteToMove)) {
             var epName = "-"
@@ -587,22 +1149,92 @@ class GameStateTracker {
                 }
             }
             val turnChar = if (candidateTurn) "w" else "b"
-            var recovered = ChessPosition.fromFen("$boardFen $turnChar $castleStr $epName 0 1")
+            var recovered = ChessPosition.fromFen("$boardFen $turnChar $castleStr $epName 0 $estimatedFullmove")
             if (recovered == null || !recovered.isValid()) {
-                recovered = ChessPosition.fromFen("$boardFen $turnChar $castleStr - 0 1")
+                recovered = ChessPosition.fromFen("$boardFen $turnChar $castleStr - 0 $estimatedFullmove")
             }
             if (recovered == null || !recovered.isValid()) {
-                recovered = ChessPosition.fromFen("$boardFen $turnChar - - 0 1")
+                recovered = ChessPosition.fromFen("$boardFen $turnChar - - 0 $estimatedFullmove")
             }
             if (recovered != null && recovered.isValid()) {
                 position = recovered
                 lastMoveUci = lastMove
                 lastMoveSan = null
+                turnAmbiguousAfterSync = (candidateTurn == whiteToMove) &&
+                    turnAmbiguous &&
+                    !recovered.isInCheck(true) &&
+                    !recovered.isInCheck(false)
                 clearRejectionState()
                 return true
             }
         }
         return false
+    }
+
+    private fun isCastlingMove(movingPiece: Char, move: ChessPosition.Move): Boolean {
+        return (movingPiece == 'K' || movingPiece == 'k') && abs((move.to and 7) - (move.from and 7)) == 2
+    }
+
+    private fun highlightMatchesMove(
+        move: ChessPosition.Move,
+        movingPiece: Char,
+        hlSet: Set<Int>
+    ): Boolean {
+        if (hlSet.size != 2) return false
+        if (move.from in hlSet && move.to in hlSet) return true
+        return when (movingPiece) {
+            'K' -> (move.from == 4 && move.to == 6 && hlSet == setOf(4, 7)) ||
+                (move.from == 4 && move.to == 2 && hlSet == setOf(4, 0))
+            'k' -> (move.from == 60 && move.to == 62 && hlSet == setOf(60, 63)) ||
+                (move.from == 60 && move.to == 58 && hlSet == setOf(60, 56))
+            else -> false
+        }
+    }
+
+    private fun inferLichessEmptyCastlingMoverIsWhite(obs: ChessPosition, hlSet: Set<Int>): Boolean? {
+        if (hlSet.size != 2) return null
+        return when {
+            hlSet == setOf(4, 7) && obs.pieceAt(6) == 'K' && obs.pieceAt(5) == 'R' -> true
+            hlSet == setOf(4, 0) && obs.pieceAt(2) == 'K' && obs.pieceAt(3) == 'R' -> true
+            hlSet == setOf(60, 63) && obs.pieceAt(62) == 'k' && obs.pieceAt(61) == 'r' -> false
+            hlSet == setOf(60, 56) && obs.pieceAt(58) == 'k' && obs.pieceAt(59) == 'r' -> false
+            else -> null
+        }
+    }
+
+    private fun inferLichessEmptyCastlingBitboardsMoverIsWhite(
+        whiteMask: Long,
+        blackMask: Long,
+        hlSet: Set<Int>
+    ): Boolean? {
+        if (hlSet.size != 2) return null
+        return when {
+            hlSet == setOf(4, 7) && (whiteMask and ((1L shl 5) or (1L shl 6))) == ((1L shl 5) or (1L shl 6)) -> true
+            hlSet == setOf(4, 0) && (whiteMask and ((1L shl 2) or (1L shl 3))) == ((1L shl 2) or (1L shl 3)) -> true
+            hlSet == setOf(60, 63) && (blackMask and ((1L shl 61) or (1L shl 62))) == ((1L shl 61) or (1L shl 62)) -> false
+            hlSet == setOf(60, 56) && (blackMask and ((1L shl 58) or (1L shl 59))) == ((1L shl 58) or (1L shl 59)) -> false
+            else -> null
+        }
+    }
+
+    private fun formatCastlingMask(mask: Int): String {
+        if (mask == 0) return "-"
+        return buildString(4) {
+            if ((mask and ChessPosition.CASTLE_WK) != 0) append('K')
+            if ((mask and ChessPosition.CASTLE_WQ) != 0) append('Q')
+            if ((mask and ChessPosition.CASTLE_BK) != 0) append('k')
+            if ((mask and ChessPosition.CASTLE_BQ) != 0) append('q')
+            if (isEmpty()) append('-')
+        }
+    }
+
+    private fun rebuildWithCastlingMask(pos: ChessPosition, castlingMask: Int): ChessPosition {
+        val turnChar = if (pos.whiteToMove) "w" else "b"
+        val castleStr = formatCastlingMask(castlingMask)
+        val ep = if (pos.epSquare in 0..63) ChessPosition.squareName(pos.epSquare) else "-"
+        return ChessPosition.fromFen(
+            "${pos.boardFen()} $turnChar $castleStr $ep ${pos.halfmoveClock} ${pos.fullmoveNumber}"
+        ) ?: pos
     }
 
     private fun isFingerHoldingOrOccluding(

@@ -93,6 +93,8 @@ class ChessPosition private constructor(
     fun isPlausiblePieceCounts(): Boolean {
         var wk = 0
         var bk = 0
+        var wkSq = -1
+        var bkSq = -1
         var wp = 0
         var bp = 0
         var wTotal = 0
@@ -102,8 +104,14 @@ class ChessPosition private constructor(
             if (ch == '.') continue
             if (ch.isUpperCase()) wTotal++ else bTotal++
             when (ch) {
-                'K' -> wk++
-                'k' -> bk++
+                'K' -> {
+                    wk++
+                    wkSq = sq
+                }
+                'k' -> {
+                    bk++
+                    bkSq = sq
+                }
                 'P' -> {
                     val rank = sq shr 3
                     if (rank == 0 || rank == 7) return false
@@ -116,7 +124,14 @@ class ChessPosition private constructor(
                 }
             }
         }
-        return wk == 1 && bk == 1 && wp <= 8 && bp <= 8 && wTotal <= 16 && bTotal <= 16
+        if (wk != 1 || bk != 1 || wp > 8 || bp > 8 || wTotal > 16 || bTotal > 16) {
+            return false
+        }
+        val kingChebyshevDist = maxOf(
+            abs((wkSq shr 3) - (bkSq shr 3)),
+            abs((wkSq and 7) - (bkSq and 7))
+        )
+        return kingChebyshevDist >= 2
     }
 
     /**
@@ -131,6 +146,15 @@ class ChessPosition private constructor(
     }
 
     fun pieceAt(sq: Int): Char = board[sq]
+
+    fun matchesMoveGeometry(
+        from: Int,
+        to: Int,
+        movedPiece: Char = if (to in 0..63) board[to] else '.'
+    ): Boolean = Companion.matchesMoveGeometry(movedPiece, from, to, board)
+
+    fun matchesMoveGeometry(piece: Char, from: Int, to: Int): Boolean =
+        Companion.matchesMoveGeometry(piece, from, to, board)
 
     fun boardFen(): String {
         val sb = StringBuilder(72)
@@ -705,7 +729,38 @@ class ChessPosition private constructor(
             }
         }
 
-        fun matchesMoveGeometry(piece: Char, from: Int, to: Int): Boolean {
+        private fun isRayClear(board: CharArray?, from: Int, to: Int): Boolean {
+            if (board == null) return true
+            val srcFile = from and 7
+            val srcRank = from shr 3
+            val dstFile = to and 7
+            val dstRank = to shr 3
+            val stepFile = (dstFile - srcFile).coerceIn(-1, 1)
+            val stepRank = (dstRank - srcRank).coerceIn(-1, 1)
+            var r = srcRank + stepRank
+            var f = srcFile + stepFile
+            while (r != dstRank || f != dstFile) {
+                if (board[r * 8 + f] != '.') return false
+                r += stepRank
+                f += stepFile
+            }
+            return true
+        }
+
+        fun matchesMoveGeometry(
+            from: Int,
+            to: Int,
+            movedPiece: Char,
+            board: CharArray? = null
+        ): Boolean = matchesMoveGeometry(movedPiece, from, to, board)
+
+        @JvmOverloads
+        fun matchesMoveGeometry(
+            piece: Char,
+            from: Int,
+            to: Int,
+            board: CharArray? = null
+        ): Boolean {
             if (piece == '.' || from !in 0..63 || to !in 0..63 || from == to) return false
             val srcFile = from and 7
             val srcRank = from shr 3
@@ -718,14 +773,52 @@ class ChessPosition private constructor(
 
             return when (piece.lowercaseChar()) {
                 'p' -> {
+                    if (srcRank == 0 || srcRank == 7) return false
                     val dir = if (isWhite) 1 else -1
-                    (rankDelta == dir && fileDelta <= 1) || (rankDelta == 2 * dir && fileDelta == 0)
+                    val startRank = if (isWhite) 1 else 6
+                    when {
+                        rankDelta == dir && fileDelta <= 1 -> true
+                        srcRank == startRank && rankDelta == 2 * dir && fileDelta == 0 -> isRayClear(board, from, to)
+                        else -> false
+                    }
                 }
                 'n' -> (fileDelta == 1 && absRankDelta == 2) || (fileDelta == 2 && absRankDelta == 1)
-                'b' -> fileDelta == absRankDelta && fileDelta > 0
-                'r' -> (fileDelta == 0) != (absRankDelta == 0)
-                'q' -> (fileDelta == absRankDelta && fileDelta > 0) || ((fileDelta == 0) != (absRankDelta == 0))
-                'k' -> maxOf(fileDelta, absRankDelta) == 1 || (fileDelta == 2 && absRankDelta == 0)
+                'b' -> fileDelta == absRankDelta && fileDelta > 0 && isRayClear(board, from, to)
+                'r' -> ((fileDelta == 0) != (absRankDelta == 0)) && isRayClear(board, from, to)
+                'q' -> ((fileDelta == absRankDelta && fileDelta > 0) || ((fileDelta == 0) != (absRankDelta == 0))) &&
+                    isRayClear(board, from, to)
+                'k' -> {
+                    if (maxOf(fileDelta, absRankDelta) == 1) return true
+                    if (isWhite) {
+                        when {
+                            // White O-O: e1+g1 (4->6) or Lichess e1+h1 (4<->7)
+                            (from == 4 && to == 6) || (from == 4 && to == 7) || (from == 7 && to == 4) ->
+                                board == null ||
+                                    (board[6] == 'K' && board[5] == 'R' && board[4] == '.') ||
+                                    (board[4] == 'K' && board[5] == '.' && board[6] == '.' && board[7] == 'R')
+                            // White O-O-O: e1+c1 (4->2) or Lichess e1+a1 (4<->0)
+                            (from == 4 && to == 2) || (from == 4 && to == 0) || (from == 0 && to == 4) ->
+                                board == null ||
+                                    (board[2] == 'K' && board[3] == 'R' && board[4] == '.') ||
+                                    (board[4] == 'K' && board[3] == '.' && board[2] == '.' && board[1] == '.' && board[0] == 'R')
+                            else -> false
+                        }
+                    } else {
+                        when {
+                            // Black O-O: e8+g8 (60->62) or Lichess e8+h8 (60<->63)
+                            (from == 60 && to == 62) || (from == 60 && to == 63) || (from == 63 && to == 60) ->
+                                board == null ||
+                                    (board[62] == 'k' && board[61] == 'r' && board[60] == '.') ||
+                                    (board[60] == 'k' && board[61] == '.' && board[62] == '.' && board[63] == 'r')
+                            // Black O-O-O: e8+c8 (60->58) or Lichess e8+a8 (60<->56)
+                            (from == 60 && to == 58) || (from == 60 && to == 56) || (from == 56 && to == 60) ->
+                                board == null ||
+                                    (board[58] == 'k' && board[59] == 'r' && board[60] == '.') ||
+                                    (board[60] == 'k' && board[59] == '.' && board[58] == '.' && board[57] == '.' && board[56] == 'r')
+                            else -> false
+                        }
+                    }
+                }
                 else -> false
             }
         }

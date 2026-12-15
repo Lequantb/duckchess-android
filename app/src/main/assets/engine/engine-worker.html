@@ -11,6 +11,7 @@
   var usingJsFallback = false;
   var gotAnyUci = false;
   var pendingCmds = [];
+  var wasmFallbackTimer = null;
 
   function emitLine(line) {
     try {
@@ -28,49 +29,113 @@
     } catch (e) {}
   }
 
+  function clearWasmFallbackTimer() {
+    if (wasmFallbackTimer !== null) {
+      clearTimeout(wasmFallbackTimer);
+      wasmFallbackTimer = null;
+    }
+  }
+
+  function flushPendingOnFirstUci() {
+    if (gotAnyUci) return;
+    gotAnyUci = true;
+    clearWasmFallbackTimer();
+    if (worker && pendingCmds.length > 0) {
+      for (var i = 0; i < pendingCmds.length; i++) {
+        if (!pendingCmds[i].sent) {
+          worker.postMessage(pendingCmds[i].cmd);
+          pendingCmds[i].sent = true;
+        }
+      }
+    }
+    pendingCmds.length = 0;
+  }
+
+  function switchToJsFallback(reason) {
+    if (usingJsFallback || gotAnyUci) return false;
+    usingJsFallback = true;
+    clearWasmFallbackTimer();
+    if (worker) {
+      try { worker.terminate(); } catch (e) {}
+      worker = null;
+    }
+    worker = spawnWorker("https://duckchess.local/stockfish.js");
+    if (worker) {
+      for (var i = 0; i < pendingCmds.length; i++) {
+        worker.postMessage(pendingCmds[i].cmd);
+        pendingCmds[i].sent = true;
+      }
+      return true;
+    }
+    if (reason) emitError(reason);
+    return false;
+  }
+
   function spawnWorker(scriptUrl) {
     try {
       var w = new Worker(scriptUrl);
       w.onmessage = function(ev) {
         var line = typeof ev.data === "string" ? ev.data : String(ev.data || "");
-        gotAnyUci = true;
+        flushPendingOnFirstUci();
         emitLine(line);
       };
       w.onerror = function(err) {
-        if (!usingJsFallback && !gotAnyUci) {
-          usingJsFallback = true;
-          try { w.terminate(); } catch (e) {}
-          worker = spawnWorker("https://duckchess.local/stockfish.js");
-          if (worker) {
-            for (var i = 0; i < pendingCmds.length; i++) {
-              worker.postMessage(pendingCmds[i]);
-            }
-          }
+        if (switchToJsFallback(err && err.message ? err.message : "wasm worker error")) {
+          if (err && typeof err.preventDefault === "function") err.preventDefault();
           return;
         }
         emitError(err && err.message ? err.message : "worker error");
       };
+      w.onmessageerror = function() {
+        if (!switchToJsFallback("worker message error")) {
+          emitError("worker message error");
+        }
+      };
       return w;
     } catch (e) {
-      if (!usingJsFallback) {
+      if (!usingJsFallback && !gotAnyUci) {
         usingJsFallback = true;
+        clearWasmFallbackTimer();
         return spawnWorker("https://duckchess.local/stockfish.js");
       }
-      emitError(e);
+      emitError(e && e.message ? e.message : String(e));
       return null;
     }
   }
 
+  window.addEventListener("unhandledrejection", function(ev) {
+    var msg = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : "unhandledrejection";
+    if (!gotAnyUci && switchToJsFallback(msg)) {
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      return;
+    }
+    if (!gotAnyUci) {
+      emitError(msg);
+    }
+  });
+
   var hasWasm = typeof WebAssembly === "object" && typeof WebAssembly.instantiate === "function";
-  worker = spawnWorker(hasWasm ? "https://duckchess.local/stockfish.wasm.js" : "https://duckchess.local/stockfish.js");
   if (!hasWasm) usingJsFallback = true;
+  worker = spawnWorker(hasWasm ? "https://duckchess.local/stockfish.wasm.js" : "https://duckchess.local/stockfish.js");
 
   window.sendUci = function(cmd) {
-    if (!gotAnyUci && pendingCmds.length < 16) {
-      pendingCmds.push(cmd);
-    }
+    var sentNow = false;
     if (worker) {
       worker.postMessage(cmd);
+      sentNow = true;
+    }
+    if (!gotAnyUci) {
+      if (pendingCmds.length < 32) {
+        pendingCmds.push({ cmd: cmd, sent: sentNow });
+      }
+      if (!usingJsFallback && wasmFallbackTimer === null) {
+        wasmFallbackTimer = setTimeout(function() {
+          wasmFallbackTimer = null;
+          if (!gotAnyUci && !usingJsFallback) {
+            switchToJsFallback("wasm uci startup timeout");
+          }
+        }, 2200);
+      }
     }
   };
 

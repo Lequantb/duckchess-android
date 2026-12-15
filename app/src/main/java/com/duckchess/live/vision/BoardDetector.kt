@@ -2,6 +2,7 @@ package com.duckchess.live.vision
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import java.util.Arrays
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -13,7 +14,9 @@ import kotlin.math.sqrt
  * Multi-scale 8x8 digital chessboard locator using integral-image checkerboard
  * parity separation + 7 internal grid-line harmonics + full-res 1D edge snapping.
  *
- * Explicitly supports full-width mobile boards (x0 = 0, size = screenWidth).
+ * Explicitly supports full-width mobile boards (x0 = 0, size = screenWidth),
+ * low-luma-contrast Blue/Icy color themes, fast cached-region scroll invalidation,
+ * and center Game-Over modal occlusion detection.
  */
 object BoardDetector {
     data class DetectedRegion(
@@ -24,6 +27,11 @@ object BoardDetector {
     ) {
         fun toRect(): Rect = Rect(left, top, left + size, top + size)
     }
+
+    private val TILE_SAMPLE_OFFSETS = floatArrayOf(0.18f, 0.31f, 0.44f, 0.56f, 0.69f, 0.82f)
+    private val STRIP_NEAR_OFFSETS = floatArrayOf(0.09f, 0.17f)
+    private val STRIP_FAR_OFFSETS = floatArrayOf(0.83f, 0.91f)
+    private val STRIP_CROSS_OFFSETS = floatArrayOf(0.24f, 0.41f, 0.59f, 0.76f)
 
     fun locateBoard(bitmap: Bitmap): DetectedRegion? {
         val w = bitmap.width
@@ -54,7 +62,7 @@ object BoardDetector {
         val minSide = min(sw, sh)
         if (minSide < 44) return null
 
-        // Build integral images for R, G, B and |gx|, |gy|
+        // Build integral images for R, G, B and chroma-aware |gx|, |gy|
         val stride = sw + 1
         val rInt = FloatArray((sh + 1) * stride)
         val gInt = FloatArray((sh + 1) * stride)
@@ -80,8 +88,31 @@ object BoardDetector {
                 val l = 0.299f * r + 0.587f * g + 0.114f * b
                 gray[yOff + x] = l
 
-                val gx = if (x > 0) abs(l - gray[yOff + x - 1]) else 0f
-                val gy = if (y > 0) abs(l - gray[(y - 1) * sw + x]) else 0f
+                val gx = if (x > 0) {
+                    val cp = sPixels[yOff + x - 1]
+                    val dl = abs(l - gray[yOff + x - 1])
+                    val dc = max(
+                        abs(r - ((cp shr 16) and 0xFF).toFloat()),
+                        max(
+                            abs(g - ((cp shr 8) and 0xFF).toFloat()),
+                            abs(b - (cp and 0xFF).toFloat())
+                        )
+                    )
+                    max(dl, 0.65f * dc)
+                } else 0f
+
+                val gy = if (y > 0) {
+                    val cu = sPixels[(y - 1) * sw + x]
+                    val dl = abs(l - gray[(y - 1) * sw + x])
+                    val dc = max(
+                        abs(r - ((cu shr 16) and 0xFF).toFloat()),
+                        max(
+                            abs(g - ((cu shr 8) and 0xFF).toFloat()),
+                            abs(b - (cu and 0xFF).toFloat())
+                        )
+                    )
+                    max(dl, 0.65f * dc)
+                } else 0f
 
                 rRow += r
                 gRow += g
@@ -210,6 +241,422 @@ object BoardDetector {
         return DetectedRegion(snapped[0], snapped[1], snapped[2], bestPolish.raw)
     }
 
+    /**
+     * Fast cached-region validation checking bounds, overall checkerboard parity separation,
+     * 4-edge (row 0, row 7, col 0, col 7) parity, and sub-cell boundary-strip parity so even
+     * a fractional 0.25..2 rank webpage scroll immediately returns false.
+     */
+    fun verifyCachedRegion(
+        pixels: IntArray,
+        origW: Int,
+        origH: Int,
+        region: DetectedRegion
+    ): Boolean {
+        if (origW < 160 || origH < 160 || pixels.size < origW * origH) return false
+        val left = region.left
+        val top = region.top
+        val size = region.size
+        if (size < 120 || left < 0 || top < 0 || left + size > origW || top + size > origH) return false
+
+        val cell = size / 8f
+        val tileR = FloatArray(64)
+        val tileG = FloatArray(64)
+        val tileB = FloatArray(64)
+        val lr = FloatArray(32)
+        val lg = FloatArray(32)
+        val lb = FloatArray(32)
+        val dr = FloatArray(32)
+        val dg = FloatArray(32)
+        val db = FloatArray(32)
+        var li = 0
+        var di = 0
+
+        val nSamples = TILE_SAMPLE_OFFSETS.size * TILE_SAMPLE_OFFSETS.size
+        val invSamples = 1f / nSamples.toFloat()
+
+        for (r in 0 until 8) {
+            val yBase = top + r * cell
+            for (c in 0 until 8) {
+                val xBase = left + c * cell
+                var sr = 0f
+                var sg = 0f
+                var sb = 0f
+                for (oy in TILE_SAMPLE_OFFSETS) {
+                    val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                    val rowOff = py * origW
+                    for (ox in TILE_SAMPLE_OFFSETS) {
+                        val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                        val argb = pixels[rowOff + px]
+                        sr += ((argb shr 16) and 0xFF).toFloat()
+                        sg += ((argb shr 8) and 0xFF).toFloat()
+                        sb += (argb and 0xFF).toFloat()
+                    }
+                }
+                val mr = sr * invSamples
+                val mg = sg * invSamples
+                val mb = sb * invSamples
+                val tIdx = r * 8 + c
+                tileR[tIdx] = mr
+                tileG[tIdx] = mg
+                tileB[tIdx] = mb
+                if (((r + c) and 1) == 0) {
+                    lr[li] = mr; lg[li] = mg; lb[li] = mb; li++
+                } else {
+                    dr[di] = mr; dg[di] = mg; db[di] = mb; di++
+                }
+            }
+        }
+
+        val fc0 = median32(lr)
+        val fc1 = median32(lg)
+        val fc2 = median32(lb)
+        val sc0 = median32(dr)
+        val sc1 = median32(dg)
+        val sc2 = median32(db)
+
+        val dr0 = fc0 - sc0
+        val dg0 = fc1 - sc1
+        val db0 = fc2 - sc2
+        val between = sqrt(dr0 * dr0 + dg0 * dg0 + db0 * db0)
+        if (between < 14.0f) return false
+
+        val d0 = FloatArray(32)
+        val d1 = FloatArray(32)
+        for (i in 0 until 32) {
+            val l0 = lr[i] - fc0; val l1 = lg[i] - fc1; val l2 = lb[i] - fc2
+            val k0 = dr[i] - sc0; val k1 = dg[i] - sc1; val k2 = db[i] - sc2
+            d0[i] = sqrt(l0 * l0 + l1 * l1 + l2 * l2)
+            d1[i] = sqrt(k0 * k0 + k1 * k1 + k2 * k2)
+        }
+        Arrays.sort(d0)
+        Arrays.sort(d1)
+        val medWithin = 0.5f * (0.5f * (d0[15] + d0[16]) + 0.5f * (d1[15] + d1[16]))
+        val p75Within = 0.5f * (d0[24] + d1[24])
+        val wComb = 0.6f * medWithin + 0.4f * p75Within
+
+        val denom = between * between + 1e-5f
+
+        // Compute piece-free tile background border samples (upper strip + mid-sides) so an outer rank/file
+        // where 4 dark pieces happen to sit on all 4 light squares (e.g. rnb1r1k1 on rank 8) still exhibits
+        // true tile background alternation, while off-board scrolled headers/footers have ~0 parity on both.
+        val bgTileR = FloatArray(64)
+        val bgTileG = FloatArray(64)
+        val bgTileB = FloatArray(64)
+        val sideMidY = floatArrayOf(0.32f, 0.50f)
+        val sideBorderX = floatArrayOf(0.09f, 0.91f)
+        val invBgSamples = 1f / 12f
+        for (r in 0 until 8) {
+            val yBase = top + r * cell
+            for (c in 0 until 8) {
+                val xBase = left + c * cell
+                var sr = 0f; var sg = 0f; var sb = 0f
+                for (oy in STRIP_NEAR_OFFSETS) {
+                    val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                    val rowOff = py * origW
+                    for (ox in STRIP_CROSS_OFFSETS) {
+                        val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                        val argb = pixels[rowOff + px]
+                        sr += ((argb shr 16) and 0xFF).toFloat()
+                        sg += ((argb shr 8) and 0xFF).toFloat()
+                        sb += (argb and 0xFF).toFloat()
+                    }
+                }
+                for (oy in sideMidY) {
+                    val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                    val rowOff = py * origW
+                    for (ox in sideBorderX) {
+                        val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                        val argb = pixels[rowOff + px]
+                        sr += ((argb shr 16) and 0xFF).toFloat()
+                        sg += ((argb shr 8) and 0xFF).toFloat()
+                        sb += (argb and 0xFF).toFloat()
+                    }
+                }
+                val idx = r * 8 + c
+                bgTileR[idx] = sr * invBgSamples
+                bgTileG[idx] = sg * invBgSamples
+                bgTileB[idx] = sb * invBgSamples
+            }
+        }
+
+        fun rowEdgeParityFrom(srcR: FloatArray, srcG: FloatArray, srcB: FloatArray, r: Int): Float {
+            var er = 0f; var eg = 0f; var eb = 0f
+            var or0 = 0f; var og = 0f; var ob = 0f
+            for (c in 0 until 8) {
+                val idx = r * 8 + c
+                if (((r + c) and 1) == 0) {
+                    er += srcR[idx]; eg += srcG[idx]; eb += srcB[idx]
+                } else {
+                    or0 += srcR[idx]; og += srcG[idx]; ob += srcB[idx]
+                }
+            }
+            val dR = (er - or0) * 0.25f
+            val dG = (eg - og) * 0.25f
+            val dB = (eb - ob) * 0.25f
+            return (dR * dr0 + dG * dg0 + dB * db0) / denom
+        }
+
+        fun colEdgeParityFrom(srcR: FloatArray, srcG: FloatArray, srcB: FloatArray, c: Int): Float {
+            var er = 0f; var eg = 0f; var eb = 0f
+            var or0 = 0f; var og = 0f; var ob = 0f
+            for (r in 0 until 8) {
+                val idx = r * 8 + c
+                if (((r + c) and 1) == 0) {
+                    er += srcR[idx]; eg += srcG[idx]; eb += srcB[idx]
+                } else {
+                    or0 += srcR[idx]; og += srcG[idx]; ob += srcB[idx]
+                }
+            }
+            val dR = (er - or0) * 0.25f
+            val dG = (eg - og) * 0.25f
+            val dB = (eb - ob) * 0.25f
+            return (dR * dr0 + dG * dg0 + dB * db0) / denom
+        }
+
+        val edgeRow0 = max(rowEdgeParityFrom(tileR, tileG, tileB, 0), rowEdgeParityFrom(bgTileR, bgTileG, bgTileB, 0))
+        val edgeRow7 = max(rowEdgeParityFrom(tileR, tileG, tileB, 7), rowEdgeParityFrom(bgTileR, bgTileG, bgTileB, 7))
+        val edgeCol0 = max(colEdgeParityFrom(tileR, tileG, tileB, 0), colEdgeParityFrom(bgTileR, bgTileG, bgTileB, 0))
+        val edgeCol7 = max(colEdgeParityFrom(tileR, tileG, tileB, 7), colEdgeParityFrom(bgTileR, bgTileG, bgTileB, 7))
+
+        val minEdgeParity = min(min(edgeRow0, edgeRow7), min(edgeCol0, edgeCol7))
+        if (minEdgeParity < 0.22f) return false
+
+        val edgeFactor = (minEdgeParity / 0.22f).coerceIn(0.04f, 1.0f).pow(2)
+        val raw = (between / (5.0f + wComb)) * edgeFactor
+        if (raw < 1.18f) return false
+
+        // Sub-cell boundary-strip parity: catches fractional 0.20..0.80 rank/file scrolls
+        // where cell interiors still partially separate, but top/bottom or left/right quarter
+        // strips cross into the adjacent rank/file (inverting parity sign).
+        fun horizontalStripParity(yOffsets: FloatArray): Float {
+            var er = 0f; var eg = 0f; var eb = 0f
+            var or0 = 0f; var og = 0f; var ob = 0f
+            val invCellSamples = 1f / (yOffsets.size * STRIP_CROSS_OFFSETS.size).toFloat()
+            for (r in 0 until 8) {
+                val yBase = top + r * cell
+                for (c in 0 until 8) {
+                    val xBase = left + c * cell
+                    var sr = 0f; var sg = 0f; var sb = 0f
+                    for (oy in yOffsets) {
+                        val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                        val rowOff = py * origW
+                        for (ox in STRIP_CROSS_OFFSETS) {
+                            val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                            val argb = pixels[rowOff + px]
+                            sr += ((argb shr 16) and 0xFF).toFloat()
+                            sg += ((argb shr 8) and 0xFF).toFloat()
+                            sb += (argb and 0xFF).toFloat()
+                        }
+                    }
+                    if (((r + c) and 1) == 0) {
+                        er += sr * invCellSamples; eg += sg * invCellSamples; eb += sb * invCellSamples
+                    } else {
+                        or0 += sr * invCellSamples; og += sg * invCellSamples; ob += sb * invCellSamples
+                    }
+                }
+            }
+            val dR = (er - or0) / 32f
+            val dG = (eg - og) / 32f
+            val dB = (eb - ob) / 32f
+            return (dR * dr0 + dG * dg0 + dB * db0) / denom
+        }
+
+        fun verticalStripParity(xOffsets: FloatArray): Float {
+            var er = 0f; var eg = 0f; var eb = 0f
+            var or0 = 0f; var og = 0f; var ob = 0f
+            val invCellSamples = 1f / (xOffsets.size * STRIP_CROSS_OFFSETS.size).toFloat()
+            for (r in 0 until 8) {
+                val yBase = top + r * cell
+                for (c in 0 until 8) {
+                    val xBase = left + c * cell
+                    var sr = 0f; var sg = 0f; var sb = 0f
+                    for (oy in STRIP_CROSS_OFFSETS) {
+                        val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                        val rowOff = py * origW
+                        for (ox in xOffsets) {
+                            val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                            val argb = pixels[rowOff + px]
+                            sr += ((argb shr 16) and 0xFF).toFloat()
+                            sg += ((argb shr 8) and 0xFF).toFloat()
+                            sb += (argb and 0xFF).toFloat()
+                        }
+                    }
+                    if (((r + c) and 1) == 0) {
+                        er += sr * invCellSamples; eg += sg * invCellSamples; eb += sb * invCellSamples
+                    } else {
+                        or0 += sr * invCellSamples; og += sg * invCellSamples; ob += sb * invCellSamples
+                    }
+                }
+            }
+            val dR = (er - or0) / 32f
+            val dG = (eg - og) / 32f
+            val dB = (eb - ob) / 32f
+            return (dR * dr0 + dG * dg0 + dB * db0) / denom
+        }
+
+        val topStrip = horizontalStripParity(STRIP_NEAR_OFFSETS)
+        val botStrip = horizontalStripParity(STRIP_FAR_OFFSETS)
+        val leftStrip = verticalStripParity(STRIP_NEAR_OFFSETS)
+        val rightStrip = verticalStripParity(STRIP_FAR_OFFSETS)
+
+        return min(min(topStrip, botStrip), min(leftStrip, rightStrip)) >= 0.22f
+    }
+
+    /**
+     * Returns true when the outer border ring of [region] still exhibits chessboard tile
+     * alternation, but the inner 4x4 center squares (rows 2..5, cols 2..5) have collapsed
+     * checkerboard alternation due to a uniform/card modal overlay (e.g. Game Over / Victory popup).
+     */
+    fun isCenterModalOccluded(
+        pixels: IntArray,
+        origW: Int,
+        origH: Int,
+        region: DetectedRegion
+    ): Boolean {
+        if (origW < 160 || origH < 160 || pixels.size < origW * origH) return false
+        val left = region.left
+        val top = region.top
+        val size = region.size
+        if (size < 120 || left < 0 || top < 0 || left + size > origW || top + size > origH) return false
+
+        val cell = size / 8f
+        val tileR = FloatArray(64)
+        val tileG = FloatArray(64)
+        val tileB = FloatArray(64)
+        val nSamples = TILE_SAMPLE_OFFSETS.size * TILE_SAMPLE_OFFSETS.size
+        val invSamples = 1f / nSamples.toFloat()
+
+        for (r in 0 until 8) {
+            val yBase = top + r * cell
+            for (c in 0 until 8) {
+                val xBase = left + c * cell
+                var sr = 0f
+                var sg = 0f
+                var sb = 0f
+                for (oy in TILE_SAMPLE_OFFSETS) {
+                    val py = (yBase + oy * cell).toInt().coerceIn(0, origH - 1)
+                    val rowOff = py * origW
+                    for (ox in TILE_SAMPLE_OFFSETS) {
+                        val px = (xBase + ox * cell).toInt().coerceIn(0, origW - 1)
+                        val argb = pixels[rowOff + px]
+                        sr += ((argb shr 16) and 0xFF).toFloat()
+                        sg += ((argb shr 8) and 0xFF).toFloat()
+                        sb += (argb and 0xFF).toFloat()
+                    }
+                }
+                val idx = r * 8 + c
+                tileR[idx] = sr * invSamples
+                tileG[idx] = sg * invSamples
+                tileB[idx] = sb * invSamples
+            }
+        }
+
+        // Outer border ring (28 perimeter squares: r == 0 || r == 7 || c == 0 || c == 7)
+        val outEvenR = FloatArray(14)
+        val outEvenG = FloatArray(14)
+        val outEvenB = FloatArray(14)
+        val outOddR = FloatArray(14)
+        val outOddG = FloatArray(14)
+        val outOddB = FloatArray(14)
+        var oe = 0
+        var oo = 0
+
+        val inEvenR = FloatArray(8)
+        val inEvenG = FloatArray(8)
+        val inEvenB = FloatArray(8)
+        val inOddR = FloatArray(8)
+        val inOddG = FloatArray(8)
+        val inOddB = FloatArray(8)
+        var ie = 0
+        var io = 0
+
+        for (r in 0 until 8) {
+            for (c in 0 until 8) {
+                val idx = r * 8 + c
+                val isEven = ((r + c) and 1) == 0
+                if (r == 0 || r == 7 || c == 0 || c == 7) {
+                    if (isEven) {
+                        outEvenR[oe] = tileR[idx]; outEvenG[oe] = tileG[idx]; outEvenB[oe] = tileB[idx]; oe++
+                    } else {
+                        outOddR[oo] = tileR[idx]; outOddG[oo] = tileG[idx]; outOddB[oo] = tileB[idx]; oo++
+                    }
+                } else if (r in 2..5 && c in 2..5) {
+                    if (isEven) {
+                        inEvenR[ie] = tileR[idx]; inEvenG[ie] = tileG[idx]; inEvenB[ie] = tileB[idx]; ie++
+                    } else {
+                        inOddR[io] = tileR[idx]; inOddG[io] = tileG[idx]; inOddB[io] = tileB[idx]; io++
+                    }
+                }
+            }
+        }
+
+        val oEr = medianSlice(outEvenR, oe)
+        val oEg = medianSlice(outEvenG, oe)
+        val oEb = medianSlice(outEvenB, oe)
+        val oOr = medianSlice(outOddR, oo)
+        val oOg = medianSlice(outOddG, oo)
+        val oOb = medianSlice(outOddB, oo)
+
+        val dr0 = oEr - oOr
+        val dg0 = oEg - oOg
+        val db0 = oEb - oOb
+        val outerBetween = sqrt(dr0 * dr0 + dg0 * dg0 + db0 * db0)
+        if (outerBetween < 14.0f) return false
+        val denom = outerBetween * outerBetween + 1e-5f
+
+        fun pairParity(idxA: Int, idxB: Int, aIsEven: Boolean): Float {
+            val evenIdx = if (aIsEven) idxA else idxB
+            val oddIdx = if (aIsEven) idxB else idxA
+            val dR = tileR[evenIdx] - tileR[oddIdx]
+            val dG = tileG[evenIdx] - tileG[oddIdx]
+            val dB = tileB[evenIdx] - tileB[oddIdx]
+            return (dR * dr0 + dG * dg0 + dB * db0) / denom
+        }
+
+        // Verify outer perimeter ring genuinely alternates as a chessboard (28 adjacent border pairs)
+        var outerAltHits = 0
+        var outerPairs = 0
+        for (c in 0 until 7) {
+            if (pairParity(c, c + 1, (c and 1) == 0) >= 0.22f) outerAltHits++
+            if (pairParity(7 * 8 + c, 7 * 8 + c + 1, ((7 + c) and 1) == 0) >= 0.22f) outerAltHits++
+            outerPairs += 2
+        }
+        for (r in 0 until 7) {
+            if (pairParity(r * 8, (r + 1) * 8, (r and 1) == 0) >= 0.22f) outerAltHits++
+            if (pairParity(r * 8 + 7, (r + 1) * 8 + 7, ((r + 7) and 1) == 0) >= 0.22f) outerAltHits++
+            outerPairs += 2
+        }
+        if (outerAltHits < (outerPairs * 0.46f).toInt()) return false
+
+        // Evaluate inner 4x4 center (rows 2..5, cols 2..5) parity collapse
+        val iEr = medianSlice(inEvenR, ie)
+        val iEg = medianSlice(inEvenG, ie)
+        val iEb = medianSlice(inEvenB, ie)
+        val iOr = medianSlice(inOddR, io)
+        val iOg = medianSlice(inOddG, io)
+        val iOb = medianSlice(inOddB, io)
+
+        val innerParityRatio = ((iEr - iOr) * dr0 + (iEg - iOg) * dg0 + (iEb - iOb) * db0) / denom
+
+        var innerAltHits = 0
+        var innerPairs = 0
+        for (r in 2..5) {
+            for (c in 2..4) {
+                if (pairParity(r * 8 + c, r * 8 + c + 1, ((r + c) and 1) == 0) >= 0.25f) innerAltHits++
+                innerPairs++
+            }
+        }
+        for (r in 2..4) {
+            for (c in 2..5) {
+                if (pairParity(r * 8 + c, (r + 1) * 8 + c, ((r + c) and 1) == 0) >= 0.25f) innerAltHits++
+                innerPairs++
+            }
+        }
+        val innerAltFrac = innerAltHits.toFloat() / max(1, innerPairs).toFloat()
+
+        return innerParityRatio < 0.24f && innerAltFrac < 0.30f
+    }
+
     private data class BoxEval(val score: Float, val raw: Float, val between: Float)
 
     private fun evalBox(
@@ -268,7 +715,7 @@ object BoardDetector {
                 d0[i] = sqrt((lr[i] - fc0) * (lr[i] - fc0) + (lg[i] - fc1) * (lg[i] - fc1) + (lb[i] - fc2) * (lb[i] - fc2))
                 d1[i] = sqrt((dr[i] - sc0) * (dr[i] - sc0) + (dg[i] - sc1) * (dg[i] - sc1) + (db[i] - sc2) * (db[i] - sc2))
             }
-            d0.sort(); d1.sort()
+            Arrays.sort(d0); Arrays.sort(d1)
             val medWithin = 0.5f * (0.5f * (d0[15] + d0[16]) + 0.5f * (d1[15] + d1[16]))
             val p75Within = 0.5f * (d0[24] + d1[24])
             wComb = 0.6f * medWithin + 0.4f * p75Within
@@ -400,7 +847,18 @@ object BoardDetector {
             for (x in 0 until rw - 1) {
                 var sum = 0f
                 for (y in sy1 until sy2) {
-                    sum += min(40f, abs(roi[y * rw + x + 1] - roi[y * rw + x]))
+                    val dl = abs(roi[y * rw + x + 1] - roi[y * rw + x])
+                    val pOff = (ry1 + y) * w + rx1 + x
+                    val c1 = pixels[pOff]
+                    val c2 = pixels[pOff + 1]
+                    val dc = max(
+                        abs(((c2 shr 16) and 0xFF) - ((c1 shr 16) and 0xFF)).toFloat(),
+                        max(
+                            abs(((c2 shr 8) and 0xFF) - ((c1 shr 8) and 0xFF)).toFloat(),
+                            abs((c2 and 0xFF) - (c1 and 0xFF)).toFloat()
+                        )
+                    )
+                    sum += min(40f, max(dl, 0.65f * dc))
                 }
                 profX[x] = sum / (sy2 - sy1)
             }
@@ -410,8 +868,20 @@ object BoardDetector {
         if (sx2 > sx1) {
             for (y in 0 until rh - 1) {
                 var sum = 0f
+                val row1Off = (ry1 + y) * w + rx1
+                val row2Off = (ry1 + y + 1) * w + rx1
                 for (x in sx1 until sx2) {
-                    sum += min(40f, abs(roi[(y + 1) * rw + x] - roi[y * rw + x]))
+                    val dl = abs(roi[(y + 1) * rw + x] - roi[y * rw + x])
+                    val c1 = pixels[row1Off + x]
+                    val c2 = pixels[row2Off + x]
+                    val dc = max(
+                        abs(((c2 shr 16) and 0xFF) - ((c1 shr 16) and 0xFF)).toFloat(),
+                        max(
+                            abs(((c2 shr 8) and 0xFF) - ((c1 shr 8) and 0xFF)).toFloat(),
+                            abs((c2 and 0xFF) - (c1 and 0xFF)).toFloat()
+                        )
+                    )
+                    sum += min(40f, max(dl, 0.65f * dc))
                 }
                 profY[y] = sum / (sx2 - sx1)
             }
@@ -500,7 +970,14 @@ object BoardDetector {
 
     private fun median32(arr: FloatArray): Float {
         val copy = arr.copyOf()
-        copy.sort()
+        Arrays.sort(copy)
         return 0.5f * (copy[15] + copy[16])
+    }
+
+    private fun medianSlice(arr: FloatArray, count: Int): Float {
+        if (count <= 0) return 0f
+        Arrays.sort(arr, 0, count)
+        val mid = count ushr 1
+        return if ((count and 1) == 0) 0.5f * (arr[mid - 1] + arr[mid]) else arr[mid]
     }
 }

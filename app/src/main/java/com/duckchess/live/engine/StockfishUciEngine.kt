@@ -12,8 +12,11 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.util.LinkedHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Native Stockfish 19 UCI engine running directly via ProcessBuilder on libstockfish.so.
@@ -21,6 +24,13 @@ import java.util.concurrent.atomic.AtomicLong
  * automatically switches to WebViewStockfishEngine (Stockfish WASM/ASM.js) and then FallbackTacticalEngine.
  */
 class StockfishUciEngine(private val context: Context) {
+    private data class AnalysisCacheKey(
+        val fen: String,
+        val movetimeMs: Int,
+        val multipv: Int,
+        val elo: Int?
+    )
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "duckchess-stockfish").apply { isDaemon = true }
     }
@@ -28,12 +38,22 @@ class StockfishUciEngine(private val context: Context) {
     private val fallback = FallbackTacticalEngine()
     private val generation = AtomicLong(0L)
 
+    private val cacheLock = Any()
+    private val analysisCache = object : LinkedHashMap<AnalysisCacheKey, AnalysisSnapshot>(96, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<AnalysisCacheKey, AnalysisSnapshot>?): Boolean {
+            return size > MAX_CACHE_ENTRIES
+        }
+    }
+
     private var process: Process? = null
     private var reader: BufferedReader? = null
     private var writer: BufferedWriter? = null
     private var nativeFailed = false
     private var configuredElo: Int? = Int.MIN_VALUE
-    private var configuredWasmElo: Int? = Int.MIN_VALUE
+    private var configuredWasmSkill: Int = -1
+    private var pendingNativeBestMoves: Int = 0
+    private var pendingWasmBestMoves: Int = 0
+    private var consecutiveWasmTimeouts: Int = 0
     private val writeLock = Any()
 
     @Volatile
@@ -41,6 +61,18 @@ class StockfishUciEngine(private val context: Context) {
 
     @Volatile
     private var wasmSearchActive = false
+
+    private fun getCachedAnalysis(key: AnalysisCacheKey): AnalysisSnapshot? {
+        synchronized(cacheLock) {
+            return analysisCache[key]
+        }
+    }
+
+    private fun putCachedAnalysis(key: AnalysisCacheKey, snapshot: AnalysisSnapshot) {
+        synchronized(cacheLock) {
+            analysisCache[key] = snapshot
+        }
+    }
 
     fun stopCurrentSearch() {
         generation.incrementAndGet()
@@ -81,9 +113,13 @@ class StockfishUciEngine(private val context: Context) {
         elo: Int?,
         reqGen: Long = generation.get()
     ): AnalysisSnapshot {
+        val requestedPv = multipv.coerceAtLeast(1)
+        val cacheKey = AnalysisCacheKey(pos.toFen(), movetimeMs, requestedPv, elo)
+        getCachedAnalysis(cacheKey)?.let { return it }
+
         if (!nativeFailed && ensureStarted()) {
             try {
-                return runUciSearch(pos, movetimeMs, multipv, elo, reqGen)
+                return runUciSearch(pos, movetimeMs, requestedPv, elo, reqGen, cacheKey)
             } catch (_: Exception) {
                 destroyProcess()
                 nativeFailed = true
@@ -95,16 +131,26 @@ class StockfishUciEngine(private val context: Context) {
         val wasReady = wasmEngine.isReady
         if (wasmEngine.ensureStarted()) {
             if (!wasReady) {
-                configuredWasmElo = Int.MIN_VALUE
+                configuredWasmSkill = -1
+                pendingWasmBestMoves = 0
+                consecutiveWasmTimeouts = 0
             }
             try {
-                return runWasmUciSearch(pos, movetimeMs, multipv, elo, reqGen)
-            } catch (_: Exception) {
-                configuredWasmElo = Int.MIN_VALUE
-                wasmEngine.destroy()
+                val result = runWasmUciSearch(pos, movetimeMs, requestedPv, elo, reqGen, cacheKey)
+                consecutiveWasmTimeouts = 0
+                return result
+            } catch (e: Exception) {
+                consecutiveWasmTimeouts++
+                val fatalError = !wasmEngine.isReady || e.message?.startsWith("__error__:") == true
+                if (fatalError || consecutiveWasmTimeouts >= 2) {
+                    consecutiveWasmTimeouts = 0
+                    configuredWasmSkill = -1
+                    pendingWasmBestMoves = 0
+                    wasmEngine.destroy()
+                }
             }
         }
-        return fallback.analyze(pos, movetimeMs, multipv)
+        return fallback.analyze(pos, movetimeMs, requestedPv)
     }
 
     private fun ensureStarted(): Boolean {
@@ -130,6 +176,7 @@ class StockfishUciEngine(private val context: Context) {
             process = proc
             reader = r
             writer = w
+            pendingNativeBestMoves = 0
 
             sendCommand("uci")
             var gotUciOk = false
@@ -164,7 +211,8 @@ class StockfishUciEngine(private val context: Context) {
         movetimeMs: Int,
         multipv: Int,
         elo: Int?,
-        reqGen: Long
+        reqGen: Long,
+        cacheKey: AnalysisCacheKey
     ): AnalysisSnapshot {
         val legalCount = pos.legalMoves().size
         if (legalCount == 0) {
@@ -177,7 +225,20 @@ class StockfishUciEngine(private val context: Context) {
         }
 
         val r = reader ?: throw IOException("Native Stockfish reader unavailable")
-        // Synchronize UCI stream to flush any leftover output from a previously aborted search
+        if (pendingNativeBestMoves > 0) {
+            sendCommand("stop")
+            val drainDeadline = System.currentTimeMillis() + 1500L
+            while (pendingNativeBestMoves > 0 && System.currentTimeMillis() < drainDeadline) {
+                val line = r.readLine() ?: throw IOException("Native Stockfish stream closed during drain")
+                if (line.startsWith("bestmove ")) {
+                    pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+                }
+            }
+            if (pendingNativeBestMoves > 0) {
+                throw IOException("Native Stockfish failed to drain pending bestmove")
+            }
+        }
+
         if (!awaitNativeReady(r, 1500L)) {
             throw IOException("Native Stockfish failed isready sync")
         }
@@ -193,12 +254,17 @@ class StockfishUciEngine(private val context: Context) {
             configuredElo = elo
         }
 
-        val pvCount = multipv.coerceIn(1, kotlin.math.min(6, legalCount))
-        sendCommand("setoption name MultiPV value $pvCount")
+        val searchPv = if (multipv >= 1 && legalCount >= 2) {
+            max(2, multipv).coerceIn(1, min(6, legalCount))
+        } else {
+            multipv.coerceIn(1, min(6, legalCount))
+        }
+        sendCommand("setoption name MultiPV value $searchPv")
         sendCommand("position fen ${pos.toFen()}")
         nativeSearchActive = true
         var sentStop = false
         try {
+            pendingNativeBestMoves++
             sendCommand("go movetime ${movetimeMs.coerceIn(50, 30_000)}")
 
             val pvMap = HashMap<Int, EngineLine>()
@@ -219,6 +285,7 @@ class StockfishUciEngine(private val context: Context) {
                         pvMap[parsed.rank] = parsed
                     }
                 } else if (line.startsWith("bestmove ")) {
+                    pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
                     gotBestMove = true
                     val parts = line.split(Regex("\\s+"))
                     if (parts.size >= 2 && parts[1] != "(none)") {
@@ -232,7 +299,11 @@ class StockfishUciEngine(private val context: Context) {
                 throw IOException("Native Stockfish terminated before producing analysis")
             }
 
-            return buildSnapshotFromPvMap(pos, pvMap, bestMove)
+            val snapshot = buildSnapshotFromPvMap(pos, pvMap, bestMove, multipv)
+            if (!sentStop && gotBestMove && reqGen == generation.get() && snapshot.bestMove != null) {
+                putCachedAnalysis(cacheKey, snapshot)
+            }
+            return snapshot
         } finally {
             nativeSearchActive = false
         }
@@ -243,6 +314,9 @@ class StockfishUciEngine(private val context: Context) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val line = r.readLine() ?: return false
+            if (line.startsWith("bestmove ")) {
+                pendingNativeBestMoves = (pendingNativeBestMoves - 1).coerceAtLeast(0)
+            }
             if (line.trim() == "readyok") return true
         }
         return false
@@ -254,6 +328,9 @@ class StockfishUciEngine(private val context: Context) {
         while (System.currentTimeMillis() < deadline) {
             val line = wasmEngine.pollLine(100L) ?: continue
             if (line.startsWith("__error__:")) return false
+            if (line.startsWith("bestmove ")) {
+                pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+            }
             if (line.trim() == "readyok") return true
         }
         return false
@@ -264,7 +341,8 @@ class StockfishUciEngine(private val context: Context) {
         movetimeMs: Int,
         multipv: Int,
         elo: Int?,
-        reqGen: Long
+        reqGen: Long,
+        cacheKey: AnalysisCacheKey
     ): AnalysisSnapshot {
         val legalCount = pos.legalMoves().size
         if (legalCount == 0) {
@@ -276,29 +354,53 @@ class StockfishUciEngine(private val context: Context) {
             return AnalysisSnapshot(pos.toFen(), null, null, eval, 0, emptyList())
         }
 
-        // Drain any leftover lines from previous worker task with an explicit isready -> readyok barrier
+        // Drain any pending bestmove from a previously interrupted search BEFORE sending isready
+        if (pendingWasmBestMoves > 0) {
+            wasmEngine.sendCommand("stop")
+            val drainDeadline = System.currentTimeMillis() + 1800L
+            while (pendingWasmBestMoves > 0 && System.currentTimeMillis() < drainDeadline) {
+                val line = wasmEngine.pollLine(80L) ?: continue
+                if (line.startsWith("__error__:")) {
+                    throw IOException(line)
+                }
+                if (line.startsWith("bestmove ")) {
+                    pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
+                }
+            }
+            if (pendingWasmBestMoves > 0) {
+                throw IOException("WASM Stockfish failed to drain pending bestmove")
+            }
+        }
+
         if (!awaitWasmReady(2200L)) {
             throw IOException("WASM Stockfish failed isready sync")
         }
-        wasmEngine.clearPendingLines()
-
-        if (elo != configuredWasmElo) {
-            if (elo == null) {
-                wasmEngine.sendCommand("setoption name UCI_LimitStrength value false")
-            } else {
-                val clamped = elo.coerceIn(1320, 3190)
-                wasmEngine.sendCommand("setoption name UCI_LimitStrength value true")
-                wasmEngine.sendCommand("setoption name UCI_Elo value $clamped")
-            }
-            configuredWasmElo = elo
+        if (pendingWasmBestMoves == 0) {
+            wasmEngine.clearPendingLines()
         }
 
-        val pvCount = multipv.coerceIn(1, kotlin.math.min(6, legalCount))
-        wasmEngine.sendCommand("setoption name MultiPV value $pvCount")
+        // stockfish.wasm supports Skill Level (0..20), NOT UCI_LimitStrength / UCI_Elo
+        val targetSkill = if (elo == null) {
+            20
+        } else {
+            (((elo.coerceIn(1320, 3190) - 1320) * 19) / (3190 - 1320)).coerceIn(0, 19)
+        }
+        if (targetSkill != configuredWasmSkill) {
+            wasmEngine.sendCommand("setoption name Skill Level value $targetSkill")
+            configuredWasmSkill = targetSkill
+        }
+
+        val searchPv = if (multipv >= 1 && legalCount >= 2) {
+            max(2, multipv).coerceIn(1, min(6, legalCount))
+        } else {
+            multipv.coerceIn(1, min(6, legalCount))
+        }
+        wasmEngine.sendCommand("setoption name MultiPV value $searchPv")
         wasmEngine.sendCommand("position fen ${pos.toFen()}")
         wasmSearchActive = true
         var sentStop = false
         try {
+            pendingWasmBestMoves++
             wasmEngine.sendCommand("go movetime ${movetimeMs.coerceIn(80, 30_000)}")
 
             val pvMap = HashMap<Int, EngineLine>()
@@ -322,6 +424,7 @@ class StockfishUciEngine(private val context: Context) {
                         pvMap[parsed.rank] = parsed
                     }
                 } else if (line.startsWith("bestmove ")) {
+                    pendingWasmBestMoves = (pendingWasmBestMoves - 1).coerceAtLeast(0)
                     gotBestMove = true
                     val parts = line.split(Regex("\\s+"))
                     if (parts.size >= 2 && parts[1] != "(none)") {
@@ -334,7 +437,12 @@ class StockfishUciEngine(private val context: Context) {
             if (!gotBestMove && pvMap.isEmpty()) {
                 throw IOException("WASM Stockfish timed out")
             }
-            return buildSnapshotFromPvMap(pos, pvMap, bestMove)
+
+            val snapshot = buildSnapshotFromPvMap(pos, pvMap, bestMove, multipv)
+            if (!sentStop && gotBestMove && reqGen == generation.get() && snapshot.bestMove != null) {
+                putCachedAnalysis(cacheKey, snapshot)
+            }
+            return snapshot
         } finally {
             wasmSearchActive = false
         }
@@ -343,10 +451,12 @@ class StockfishUciEngine(private val context: Context) {
     private fun buildSnapshotFromPvMap(
         pos: ChessPosition,
         pvMap: Map<Int, EngineLine>,
-        bestMove: String?
+        bestMove: String?,
+        multipv: Int
     ): AnalysisSnapshot {
         val ordered = pvMap.entries.sortedBy { it.key }.map { it.value }
         val suggestions = MoveQualityClassifier.buildMoveSuggestions(pos, ordered)
+            .take(multipv.coerceAtLeast(1))
         val top = ordered.firstOrNull()
         val chosenBest = bestMove ?: top?.move
         val chosenSan = chosenBest?.let { uci -> pos.parseUciMove(uci)?.let { pos.toSan(it) } } ?: top?.san
@@ -437,6 +547,7 @@ class StockfishUciEngine(private val context: Context) {
         process = null
         reader = null
         writer = null
+        pendingNativeBestMoves = 0
     }
 
     fun shutdown() {
@@ -444,5 +555,9 @@ class StockfishUciEngine(private val context: Context) {
         destroyProcess()
         wasmEngine.destroy()
         executor.shutdownNow()
+    }
+
+    companion object {
+        private const val MAX_CACHE_ENTRIES = 64
     }
 }

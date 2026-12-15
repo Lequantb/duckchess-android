@@ -50,7 +50,29 @@ data class MoveSuggestion(
     val depth: Int = 0,
     val lossCp: Int = 0,
     val reason: String? = null
-)
+) {
+    fun promotionPieceChar(): Char? {
+        if (move.length < 5) return null
+        val ch = move[4].lowercaseChar()
+        return if (ch == 'q' || ch == 'n' || ch == 'r' || ch == 'b') ch else null
+    }
+
+    fun promotionBadgeLabel(): String? = when (promotionPieceChar()) {
+        'q' -> "=Q"
+        'n' -> "=N"
+        'r' -> "=R"
+        'b' -> "=B"
+        else -> null
+    }
+
+    fun promotionVietnameseLabel(): String? = when (promotionPieceChar()) {
+        'q' -> "Phong Hậu"
+        'n' -> "Phong Mã"
+        'r' -> "Phong Xe"
+        'b' -> "Phong Tượng"
+        else -> null
+    }
+}
 
 data class EngineLine(
     val rank: Int,
@@ -91,13 +113,23 @@ data class LiveSettings(
     val showOverlayArrows: Boolean = true,
     val showOverlayEvalBar: Boolean = true,
     val inAppChessUrl: String = "https://www.chess.com/play/online"
-)
+) {
+    fun requiresEngineReanalysis(previous: LiveSettings?): Boolean {
+        if (previous == null) return true
+        return elo != previous.elo ||
+            movetimeMs != previous.movetimeMs ||
+            moveCount != previous.moveCount ||
+            whiteOpeningKey != previous.whiteOpeningKey ||
+            blackOpeningKey != previous.blackOpeningKey
+    }
+}
 
 data class LiveStatusSnapshot(
     val serviceRunning: Boolean = false,
     val hasProjection: Boolean = false,
     val inAppModeActive: Boolean = false,
     val isProtectedBlackFrame: Boolean = false,
+    val isModalOccluded: Boolean = false,
     val fen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     val boardFen: String = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
     val orientation: String = "white",
@@ -127,7 +159,24 @@ object LiveStateRepository {
     @Volatile
     var onMainActivityVisibilityChanged: ((Boolean) -> Unit)? = null
 
+    private val themeClearListeners = CopyOnWriteArrayList<() -> Unit>()
+
     private val listeners = CopyOnWriteArrayList<LiveStateListener>()
+
+    fun addThemeClearListener(listener: () -> Unit) {
+        themeClearListeners.addIfAbsent(listener)
+    }
+
+    fun removeThemeClearListener(listener: () -> Unit) {
+        themeClearListeners.remove(listener)
+    }
+
+    fun notifyThemesCleared() {
+        update { it.copy(learnedThemeCount = 0) }
+        for (cb in themeClearListeners) {
+            cb.invoke()
+        }
+    }
 
     fun setMainActivityVisible(visible: Boolean) {
         if (isMainActivityVisible != visible) {
@@ -145,6 +194,7 @@ object LiveStateRepository {
         listeners.remove(listener)
     }
 
+    @Synchronized
     fun update(transform: (LiveStatusSnapshot) -> LiveStatusSnapshot) {
         val next = transform(current)
         current = next

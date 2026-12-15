@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.util.AttributeSet
 import android.view.View
 import com.duckchess.live.chess.ChessPosition
@@ -36,6 +37,14 @@ class ChessPreviewView @JvmOverloads constructor(
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = dp(9f)
+        isFakeBoldText = true
+    }
+    private val badgeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+    }
+    private val promoTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         isFakeBoldText = true
     }
 
@@ -133,9 +142,17 @@ class ChessPreviewView @JvmOverloads constructor(
         for (idx in suggestions.indices.reversed()) {
             val s = suggestions[idx]
             if (s.move.length < 4) continue
+            val fromTo = s.move.substring(0, 4)
             val fSq = ChessPosition.parseSquare(s.move.substring(0, 2))
             val tSq = ChessPosition.parseSquare(s.move.substring(2, 4))
             if (fSq < 0 || tSq < 0) continue
+            val promoBadge = s.promotionBadgeLabel()
+            val dupRank = if (promoBadge != null) {
+                (0 until idx).count {
+                    suggestions[it].move.length >= 4 && suggestions[it].move.substring(0, 4) == fromTo
+                }
+            } else 0
+
             val fVis = ChessPosition.squareToVisualIndex(fSq, orientation)
             val tVis = ChessPosition.squareToVisualIndex(tSq, orientation)
             val x1 = bx + ((fVis % 8) + 0.5f) * cell
@@ -146,8 +163,18 @@ class ChessPreviewView @JvmOverloads constructor(
             val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
             if (len < 1f) continue
             val ux = dx / len; val uy = dy / len
-            val tipX = x2 - ux * (cell * 0.13f)
-            val tipY = y2 - uy * (cell * 0.13f)
+
+            val perpShift = if (dupRank > 0) {
+                (if (dupRank % 2 == 1) 1f else -1f) * ((dupRank + 1) / 2) * (cell * 0.055f)
+            } else 0f
+            val sx1 = x1 - uy * perpShift
+            val sy1 = y1 + ux * perpShift
+            val sx2 = x2 - uy * perpShift
+            val sy2 = y2 + ux * perpShift
+
+            val tipBack = cell * (0.13f + 0.04f * min(2, dupRank))
+            val tipX = sx2 - ux * tipBack
+            val tipY = sy2 - uy * tipBack
             val endX = tipX - ux * (cell * 0.23f)
             val endY = tipY - uy * (cell * 0.23f)
 
@@ -159,7 +186,7 @@ class ChessPreviewView @JvmOverloads constructor(
             }
             linePaint.color = color
             linePaint.strokeWidth = max(dp(3f), cell * 0.11f)
-            canvas.drawLine(x1, y1, endX, endY, linePaint)
+            canvas.drawLine(sx1, sy1, endX, endY, linePaint)
 
             val nx = -uy * (cell * 0.19f); val ny = ux * (cell * 0.19f)
             val head = Path().apply {
@@ -170,6 +197,37 @@ class ChessPreviewView @JvmOverloads constructor(
             }
             paint.color = color
             canvas.drawPath(head, paint)
+
+            if (promoBadge != null) {
+                val shift = if (dupRank > 0) {
+                    (if (dupRank % 2 == 1) -1f else 1f) * (cell * 0.045f)
+                } else 0f
+                val r = if (dupRank > 0) {
+                    (cell * 0.16f).coerceAtMost(cell * 0.165f)
+                } else {
+                    (cell * 0.195f).coerceAtMost(cell * 0.21f)
+                }
+                val cx = x2 + cell * 0.21f + shift
+                val cy = y2 - cell * 0.21f
+                val accentColor = when (s.promotionPieceChar()) {
+                    'n' -> Color.parseColor("#26C2A3")
+                    'r' -> Color.parseColor("#64B5F6")
+                    'b' -> Color.parseColor("#FFB74D")
+                    else -> Color.parseColor("#FFD54F")
+                }
+                paint.color = Color.argb(248, 20, 25, 17)
+                canvas.drawCircle(cx, cy, r, paint)
+
+                badgeStrokePaint.color = accentColor
+                badgeStrokePaint.strokeWidth = max(1.4f, cell * 0.032f)
+                canvas.drawCircle(cx, cy, r, badgeStrokePaint)
+
+                promoTextPaint.color = accentColor
+                promoTextPaint.textSize = max(dp(6.5f), r * 1.02f).coerceAtMost(r * 1.18f)
+                val fm = promoTextPaint.fontMetrics
+                val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+                canvas.drawText(promoBadge, cx, baseline, promoTextPaint)
+            }
         }
     }
 

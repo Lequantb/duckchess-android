@@ -4,10 +4,13 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.text.TextUtils
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.CheckBox
 import android.widget.ImageView
@@ -21,7 +24,9 @@ import com.duckchess.live.chess.OpeningEntry
 import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.model.NormalizedRect
-import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Minimalist, 100% auto-detecting draggable floating HUD (supports BOTH system WindowManager overlay
@@ -57,11 +62,21 @@ class FloatingHudView(
     private val whiteOpeningBtn: TextView
     private val blackOpeningBtn: TextView
     private lateinit var openingDropdownScroll: ScrollView
-    private lateinit var openingDropdownList: LinearLayout
+    private val openingDropdownList: LinearLayout
 
     private var isCollapsed = false
     private var isQuickOpen = false
     private var activeOpeningPickerSide: String? = null // "white", "black", or null
+    private var isTrackingEloSeek = false
+
+    private val touchSlop: Int = ViewConfiguration.get(context).scaledTouchSlop
+    private val tmpScreenLoc = IntArray(2)
+    private var dragInitX = 0
+    private var dragInitY = 0
+    private var dragDownRawX = 0f
+    private var dragDownRawY = 0f
+    private var isDraggingHud = false
+    private var touchStartedOnSeekBar = false
 
     private val expandedBg = GradientDrawable().apply {
         setColor(Color.argb(252, 20, 24, 18))
@@ -182,12 +197,22 @@ class FloatingHudView(
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = 1320 + p * 50
                     eloLabel.text = if (v >= 3200) "Tối đa" else "$v"
-                    if (fromUser) {
-                        settingsStore.update { it.copy(elo = if (v >= 3200) null else v.coerceIn(1320, 3190)) }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    isTrackingEloSeek = true
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    isTrackingEloSeek = false
+                    val p = sb?.progress ?: return
+                    val v = 1320 + p * 50
+                    val nextElo = if (v >= 3200) null else v.coerceIn(1320, 3190)
+                    eloLabel.text = if (nextElo == null) "Tối đa" else "$nextElo"
+                    if (settingsStore.settings.elo != nextElo) {
+                        settingsStore.update { it.copy(elo = nextElo) }
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
         quickPanel.addView(eloSeek, LayoutParams(dp(210), LayoutParams.WRAP_CONTENT))
@@ -238,7 +263,7 @@ class FloatingHudView(
                 cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.parseColor("#475736"))
             }
-            setOnTouchListener { v, ev ->
+            setOnTouchListener { v, _ ->
                 v.parent?.requestDisallowInterceptTouchEvent(true)
                 false
             }
@@ -285,13 +310,23 @@ class FloatingHudView(
         }
         bubbleRoot.addView(bubbleLogo, LayoutParams(dp(48), dp(48)))
         addView(bubbleRoot)
-
-        setupDragBehavior()
     }
 
     fun render(snapshot: LiveStatusSnapshot) {
         val evalTxt = snapshot.analysis?.evaluation?.formatText() ?: "0.0"
-        val bestTxt = snapshot.analysis?.bestSan ?: snapshot.analysis?.bestMove ?: "-"
+        val bestSuggestion = snapshot.analysis?.suggestions?.firstOrNull()
+        val promoVi = bestSuggestion?.promotionVietnameseLabel()
+        val rawBestTxt = snapshot.analysis?.bestSan ?: bestSuggestion?.san ?: snapshot.analysis?.bestMove ?: "-"
+        val bestTxt = if (promoVi != null) {
+            val cleanMove = if (!rawBestTxt.contains('=') && bestSuggestion.promotionBadgeLabel() != null) {
+                "$rawBestTxt${bestSuggestion.promotionBadgeLabel()}"
+            } else {
+                rawBestTxt
+            }
+            "$cleanMove ($promoVi)"
+        } else {
+            rawBestTxt
+        }
         summaryText.text = if (snapshot.isProtectedBlackFrame && windowManager != null) {
             "⚠ Màn hình đen"
         } else {
@@ -307,10 +342,12 @@ class FloatingHudView(
         }
 
         val cfg = settingsStore.settings
-        val eloVal = cfg.elo ?: 3200
-        eloLabel.text = if (cfg.elo == null) "Tối đa" else "$eloVal"
-        val targetProg = ((eloVal - 1320) / 50).coerceIn(0, eloSeek.max)
-        if (eloSeek.progress != targetProg) eloSeek.progress = targetProg
+        if (!isTrackingEloSeek) {
+            val eloVal = cfg.elo ?: 3200
+            eloLabel.text = if (cfg.elo == null) "Tối đa" else "$eloVal"
+            val targetProg = ((eloVal - 1320) / 50).coerceIn(0, eloSeek.max)
+            if (eloSeek.progress != targetProg) eloSeek.progress = targetProg
+        }
         if (arrowsCb.isChecked != cfg.showOverlayArrows) arrowsCb.isChecked = cfg.showOverlayArrows
         if (evalBarCb.isChecked != cfg.showOverlayEvalBar) evalBarCb.isChecked = cfg.showOverlayEvalBar
         refreshOpeningSelectorLabels()
@@ -518,12 +555,35 @@ class FloatingHudView(
         return (layoutParams as? MarginLayoutParams)?.topMargin ?: 0
     }
 
+    private fun queryScreenBounds(wm: WindowManager): Pair<Int, Int> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val b = wm.currentWindowMetrics.bounds
+                if (b.width() > 0 && b.height() > 0) {
+                    return b.width() to b.height()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay?.getRealMetrics(dm)
+        val sw = if (dm.widthPixels > 0) dm.widthPixels else resources.displayMetrics.widthPixels
+        val sh = if (dm.heightPixels > 0) dm.heightPixels else resources.displayMetrics.heightPixels
+        return max(320, sw) to max(320, sh)
+    }
+
     private fun setHudPosition(newX: Int, newY: Int) {
         val wm = windowManager
         val wlp = windowLayoutParams
+        val effW = if (width > 0) width else dp(48)
+        val effH = if (height > 0) height else dp(48)
         if (wm != null && wlp != null) {
-            wlp.x = newX
-            wlp.y = newY
+            val (screenW, screenH) = queryScreenBounds(wm)
+            val maxX = max(0, screenW - min(effW, screenW))
+            val maxY = max(0, screenH - min(effH, screenH))
+            wlp.x = newX.coerceIn(0, maxX)
+            wlp.y = newY.coerceIn(0, maxY)
             try {
                 wm.updateViewLayout(this, wlp)
             } catch (_: Exception) {
@@ -532,10 +592,10 @@ class FloatingHudView(
             val mlp = layoutParams as? MarginLayoutParams ?: return
             val pView = parent as? View
             val maxX = if (pView != null && pView.width > dp(48)) {
-                (pView.width - dp(48)).coerceAtLeast(0)
+                (pView.width - min(effW, pView.width)).coerceAtLeast(0)
             } else Int.MAX_VALUE
             val maxY = if (pView != null && pView.height > dp(48)) {
-                (pView.height - dp(48)).coerceAtLeast(0)
+                (pView.height - min(effH, pView.height)).coerceAtLeast(0)
             } else Int.MAX_VALUE
             mlp.leftMargin = newX.coerceIn(0, maxX)
             mlp.topMargin = newY.coerceIn(0, maxY)
@@ -550,6 +610,9 @@ class FloatingHudView(
             try {
                 wm.updateViewLayout(this, wlp)
             } catch (_: Exception) {
+            }
+            post {
+                setHudPosition(wlp.x, wlp.y)
             }
         } else {
             requestLayout()
@@ -567,39 +630,84 @@ class FloatingHudView(
         }
     }
 
-    private fun setupDragBehavior() {
-        var initX = 0
-        var initY = 0
-        var touchX = 0f
-        var touchY = 0f
-        var moved = false
+    private fun isTouchOnView(rawX: Float, rawY: Float, target: View): Boolean {
+        if (!target.isShown || target.width <= 0 || target.height <= 0) return false
+        target.getLocationOnScreen(tmpScreenLoc)
+        val pad = dp(6)
+        return rawX >= tmpScreenLoc[0] - pad &&
+            rawX <= tmpScreenLoc[0] + target.width + pad &&
+            rawY >= tmpScreenLoc[1] - pad &&
+            rawY <= tmpScreenLoc[1] + target.height + pad
+    }
 
-        setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    initX = getHudX()
-                    initY = getHudY()
-                    touchX = event.rawX
-                    touchY = event.rawY
-                    moved = false
-                    true
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragInitX = getHudX()
+                dragInitY = getHudY()
+                dragDownRawX = ev.rawX
+                dragDownRawY = ev.rawY
+                isDraggingHud = false
+                touchStartedOnSeekBar = isQuickOpen && isTouchOnView(ev.rawX, ev.rawY, eloSeek)
+                return false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (touchStartedOnSeekBar) return false
+                if (isDraggingHud) return true
+                val dx = ev.rawX - dragDownRawX
+                val dy = ev.rawY - dragDownRawY
+                if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                    isDraggingHud = true
+                    return true
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - touchX
-                    val dy = event.rawY - touchY
-                    if (abs(dx) > dp(4) || abs(dy) > dp(4)) moved = true
-                    setHudPosition(initX + dx.toInt(), initY + dy.toInt())
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved && isCollapsed) {
-                        setCollapsed(false)
-                    }
-                    true
-                }
-                else -> false
+                return false
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isDraggingHud = false
+                touchStartedOnSeekBar = false
+                return false
             }
         }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                dragInitX = getHudX()
+                dragInitY = getHudY()
+                dragDownRawX = event.rawX
+                dragDownRawY = event.rawY
+                isDraggingHud = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = event.rawX - dragDownRawX
+                val dy = event.rawY - dragDownRawY
+                if (!isDraggingHud && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                    isDraggingHud = true
+                }
+                if (isDraggingHud) {
+                    setHudPosition(dragInitX + dx.toInt(), dragInitY + dy.toInt())
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val wasDragging = isDraggingHud
+                isDraggingHud = false
+                touchStartedOnSeekBar = false
+                if (!wasDragging && isCollapsed) {
+                    setCollapsed(false)
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDraggingHud = false
+                touchStartedOnSeekBar = false
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

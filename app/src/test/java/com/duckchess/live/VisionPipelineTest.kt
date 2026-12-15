@@ -809,5 +809,267 @@ class VisionPipelineTest {
         assertNotNull(opening2)
         assertEquals(pos.boardFen(), opening2!!.boardFen)
         assertEquals("white", opening2.orientation)
+
+        // verifyCachedRegion must accept det1 on initialFrame and reject det1 once scrolled to boardTop = 196!
+        assertTrue(BoardDetector.verifyCachedRegion(initialFrame, 540, 1200, det1))
+        assertFalse(
+            "verifyCachedRegion must detect webpage scroll immediately via 4-edge parity",
+            BoardDetector.verifyCachedRegion(scrolledFrame, 540, 1200, det1)
+        )
+    }
+
+    @Test
+    fun lichessOliveGreenOppositeParityCaptureAndCastlingHighlightsUnstickOpponentTurn() {
+        // 1. Calibrate theme from real screenshot
+        val (w0, h0, rgb0) = loadGzipRgbResource("bluestacks_checkmate_qg.rgb.gz")
+        val reg0 = BoardDetector.locateBoard(rgb0, w0, h0)!!
+        val vision = DuckVisionEngine(null)
+        val can0 = vision.cropAndCanonicalize(rgb0, w0, h0, reg0.left, reg0.top, reg0.size)
+        val open0 = vision.inferOpeningPosition(can0, maxPlies = 5)!!
+        assertTrue(vision.calibrate(can0, open0.boardFen, open0.orientation))
+
+        // 2. Render Lichess brown board (#F0D9B5 light / #B58863 dark) with Lichess olive-green
+        // rgba(155, 199, 0, 0.41) blended across OPPOSITE-PARITY squares d8 (light) -> d5 (dark) after Qxd5!
+        val afterQxd5 = ChessPosition.fromFen("r1b1k2r/pp2ppbp/2n3p1/3q4/2PP4/2N1BN2/PP1Q1PPP/R3K2R w KQkq - 0 10")!!
+        val d8 = ChessPosition.parseSquare("d8")
+        val d5 = ChessPosition.parseSquare("d5")
+        val screenW = 540
+        val screenH = 1200
+        val boardTop = 300
+        val boardSize = 540
+        val cell = boardSize / 8f
+        val lichessPixels = IntArray(screenW * screenH) { 0xFF161512.toInt() }
+
+        fun blendOlive(bg: Int): Int {
+            val a = 0.41f
+            val br = (bg shr 16) and 0xFF
+            val bgc = (bg shr 8) and 0xFF
+            val bb = bg and 0xFF
+            val nr = (br * (1f - a) + 155f * a).toInt().coerceIn(0, 255)
+            val ng = (bgc * (1f - a) + 199f * a).toInt().coerceIn(0, 255)
+            val nb = (bb * (1f - a) + 0f * a).toInt().coerceIn(0, 255)
+            return (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+        }
+
+        for (y in boardTop until boardTop + boardSize) {
+            val row = ((y - boardTop) / cell).toInt().coerceIn(0, 7)
+            for (x in 0 until boardSize) {
+                val col = (x / cell).toInt().coerceIn(0, 7)
+                val visIdx = row * 8 + col
+                val sq = ChessPosition.visualIndexToSquare(visIdx, "white")
+                val isLight = ((row + col) and 1) == 0
+                var bg = if (isLight) 0xFFF0D9B5.toInt() else 0xFFB58863.toInt()
+                if (sq == d8 || sq == d5) {
+                    bg = blendOlive(bg)
+                }
+                val lx = (x - col * cell) / cell
+                val ly = (y - boardTop - row * cell) / cell
+                val piece = afterQxd5.pieceAt(sq)
+                var px = bg
+                if (piece != '.') {
+                    val dist = pieceSdf(piece.lowercaseChar(), lx, ly)
+                    if (dist < 0f) {
+                        px = if (dist > -0.05f) 0xFF181818.toInt()
+                        else if (piece.isUpperCase()) 0xFFFAFAFA.toInt() else 0xFF262421.toInt()
+                    }
+                }
+                lichessPixels[y * screenW + x] = px
+            }
+        }
+
+        val canLichess = vision.cropAndCanonicalize(lichessPixels, screenW, screenH, 0, boardTop, boardSize)
+        vision.orientation = "white"
+        val recLichess = vision.recognize(canLichess)
+        assertEquals(
+            "Lichess opposite-parity olive-green highlight (d8 light -> d5 dark) must be detected!",
+            setOf(d8, d5),
+            recLichess.highlightedPair?.let { setOf(it.first, it.second) }
+        )
+
+        // 3. Opposite-turn highlighted 1-ply recovery: if tracker was wedged on Black's turn (whiteToMove = false)
+        // when White actually played 10.Qc2 (d2->c2 highlighted), tracker must commit ADVANCED instead of PREMOVE_QUEUED!
+        val wedgedBeforeQc2 = afterQxd5.withTurn(false)
+        val afterQc2 = afterQxd5.applyUci("d2c2")!!
+        val d2 = ChessPosition.parseSquare("d2")
+        val c2 = ChessPosition.parseSquare("c2")
+        val tracker = GameStateTracker()
+        tracker.reset(wedgedBeforeQc2)
+        val unstuck = tracker.reconcilePiecePlacement(
+            observedBoardFen = afterQc2.boardFen(),
+            highlightedSquares = d2 to c2,
+            observedWhiteMask = afterQc2.whiteBitboard,
+            observedBlackMask = afterQc2.blackBitboard
+        )
+        assertEquals(
+            "Real highlighted player move must unstick wrong-phase tracker instead of returning PREMOVE_QUEUED",
+            GameStateTracker.Outcome.ADVANCED,
+            unstuck.outcome
+        )
+        assertEquals("d2c2", unstuck.lastMoveUci)
+        assertFalse("After White played Qc2, it must now be Black's turn", tracker.position.whiteToMove)
+
+        // 4. Lichess 2-empty-square castling highlight (e8 + h8 empty after Black O-O) must repair stale turn!
+        val afterBlackOO = ChessPosition.fromFen("r1bq1rk1/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQ - 4 4")!!
+        tracker.resyncPiecePlacement(afterBlackOO.boardFen(), whiteToMove = false)
+        assertTrue(
+            "Lichess e8+h8 castling highlight must repair stale Black turn to White's turn",
+            tracker.correctTurnFromHighlight(ChessPosition.parseSquare("e8") to ChessPosition.parseSquare("h8"))
+        )
+        assertTrue(tracker.position.whiteToMove)
+
+        // 5. Blocked sliding ray (empty d8 + White Queen on d1 blocked by White pawn on d2/d4) must NEVER false-flip turn!
+        val startAfterE4E5 = ChessPosition.start().applyUci("e2e4")!!.applyUci("e7e5")!! // White to move, d2 has 'P', d1 has 'Q'
+        val withEmptyD8 = ChessPosition.fromFen("rnb1kbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2")!!
+        tracker.reset(withEmptyD8)
+        assertFalse(
+            "Blocked ray d8->d1 through pawns must NOT falsely flip White's turn to Black!",
+            tracker.correctTurnFromHighlight(ChessPosition.parseSquare("d8") to ChessPosition.parseSquare("d1"))
+        )
+        assertTrue(tracker.position.whiteToMove)
+        assertNotNull(startAfterE4E5)
+    }
+
+    @Test
+    fun endgameKingProximityCheckGlowAndAdjacentKingGuardNeverSwapTeamColors() {
+        // 1. Adjacent Kings are illegal in chess and must be rejected by isPlausiblePieceCounts()
+        val illegalAdjacentKings = ChessPosition.fromFen("8/8/8/4K3/4k3/8/8/8 w - - 0 1")!!
+        assertFalse("Adjacent Kings (e5 & e4) must be rejected as implausible", illegalAdjacentKings.isPlausiblePieceCounts())
+
+        val legalOppositionKings = ChessPosition.fromFen("8/4k3/8/4K3/8/8/8/8 w - - 0 1")!!
+        assertTrue("Opposition Kings separated by 1 rank (e5 & e7) must be plausible", legalOppositionKings.isPlausiblePieceCounts())
+
+        // 2. Sparse 3-piece endgame (Ke5, Pd6 checking ke7 with bright red check-glow on e7!)
+        val endgamePos = ChessPosition.fromFen("8/4k3/3P4/4K3/8/8/8/8 b - - 0 60")!!
+        val e7 = ChessPosition.parseSquare("e7")
+        val pixels = renderPhoneScreenshot(
+            pos = endgamePos,
+            orientation = "white",
+            premoveSquares = setOf(e7) // coral/red check tint on Black King's square e7!
+        )
+        val reg = BoardDetector.locateBoard(pixels, 540, 1200)
+        assertNotNull(reg)
+        val vision = DuckVisionEngine(null)
+        val can = vision.cropAndCanonicalize(pixels, 540, 1200, reg!!.left, reg.top, reg.size)
+        vision.orientation = "white"
+        val rec = vision.recognize(can)
+        val recPos = ChessPosition.fromFen("${rec.boardFen} b - - 0 60")
+        assertNotNull(recPos)
+        assertTrue(
+            "Sparse endgame with red check-glow near opposing King must preserve legal non-adjacent Kings",
+            recPos!!.isPlausiblePieceCounts()
+        )
+        assertEquals('K', recPos.pieceAt(ChessPosition.parseSquare("e5")))
+        assertEquals('k', recPos.pieceAt(ChessPosition.parseSquare("e7")))
+    }
+
+    @Test
+    fun blackSideMidGameSyncAndAmbiguousTurnRecoveryWorkWithoutMove1Calibration() {
+        // Mid-game Sicilian position viewed from BLACK's perspective (orientation = "black"), ZERO Move-1 calibration!
+        val midBlackPos = ChessPosition.fromFen("r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R3KB1R b KQ - 2 9")!!
+        val frame = renderPhoneScreenshot(pos = midBlackPos, orientation = "black", boardTop = 280)
+        val reg = BoardDetector.locateBoard(frame, 540, 1200)
+        assertNotNull(reg)
+
+        val vision = DuckVisionEngine(null)
+        val can = vision.cropAndCanonicalize(frame, 540, 1200, reg!!.left, reg.top, reg.size)
+        val rec = vision.recognizeBestOrientation(can, arrowMask = null, preferredOrientation = null)
+        assertEquals(
+            "Mid-game Black-at-bottom board must auto-detect 'black' orientation (never default to built-in 'white')",
+            "black",
+            vision.orientation
+        )
+        assertTrue(java.lang.Long.bitCount(rec.occupiedBitboard) >= 24)
+
+        // Sync without highlight (turnAmbiguous = true, assuming Black to move = false), then White actually plays 0-0-0!
+        val whiteToMovePos = midBlackPos.withTurn(true)
+        val afterWhiteOOO = whiteToMovePos.applyUci("e1c1")!!
+        val tracker = GameStateTracker()
+        assertTrue(tracker.resyncPiecePlacement(midBlackPos.boardFen(), whiteToMove = false, turnAmbiguous = true))
+        val adv = tracker.reconcilePiecePlacement(
+            observedBoardFen = afterWhiteOOO.boardFen(),
+            observedWhiteMask = afterWhiteOOO.whiteBitboard,
+            observedBlackMask = afterWhiteOOO.blackBitboard
+        )
+        assertEquals(
+            "Ambiguous-turn mid-game sync must seamlessly accept opposite side's 1-ply move!",
+            GameStateTracker.Outcome.ADVANCED,
+            adv.outcome
+        )
+        assertEquals("e1c1", adv.lastMoveUci)
+        assertFalse("After White played O-O-O, it must be Black's turn!", tracker.position.whiteToMove)
+    }
+
+    @Test
+    fun gameOverCenterModalOcclusionIsDetectedWithoutFalsePositivesOnActiveGames() {
+        val pos = ChessPosition.start().applyUci("e2e4")!!.applyUci("e7e5")!!.applyUci("g1f3")!!.applyUci("b8c6")!!
+        val cleanFrame = renderPhoneScreenshot(pos, orientation = "white", boardTop = 300, boardSize = 540)
+        val reg = BoardDetector.locateBoard(cleanFrame, 540, 1200)!!
+        assertFalse(
+            "Normal active game must NOT be flagged as modal-occluded",
+            BoardDetector.isCenterModalOccluded(cleanFrame, 540, 1200, reg)
+        )
+
+        // Paint a typical dark rounded Game-Over modal card covering the inner 4x4 squares of the board
+        val modalFrame = cleanFrame.copyOf()
+        val modalLeft = reg.left + (reg.size * 0.20f).toInt()
+        val modalRight = reg.left + (reg.size * 0.80f).toInt()
+        val modalTop = reg.top + (reg.size * 0.22f).toInt()
+        val modalBottom = reg.top + (reg.size * 0.78f).toInt()
+        for (y in modalTop until modalBottom) {
+            for (x in modalLeft until modalRight) {
+                modalFrame[y * 540 + x] = if (y in (modalBottom - 52)..(modalBottom - 18)) 0xFF81B64C.toInt() else 0xFF262421.toInt()
+            }
+        }
+        assertTrue(
+            "Centered Game-Over modal card covering inner 4x4 squares must be detected to pause CPU thrashing!",
+            BoardDetector.isCenterModalOccluded(modalFrame, 540, 1200, reg)
+        )
+    }
+
+    @Test
+    fun promotionCalloutContractsBitboardPromotionAndSettingsFilterWorkCleanly() {
+        val queenPromo = MoveSuggestion("e7e8q", "e8=Q+", MoveCategory.BEST)
+        val knightPromo = MoveSuggestion("e7e8n", "e8=N+", MoveCategory.BRILLIANT)
+        val normalMove = MoveSuggestion("e2e4", "e4", MoveCategory.BEST)
+
+        assertEquals("=Q", queenPromo.promotionBadgeLabel())
+        assertEquals("Phong Hậu", queenPromo.promotionVietnameseLabel())
+        assertEquals("=N", knightPromo.promotionBadgeLabel())
+        assertEquals("Phong Mã", knightPromo.promotionVietnameseLabel())
+        assertNull(normalMove.promotionBadgeLabel())
+        assertNull(normalMove.promotionVietnameseLabel())
+
+        // GeometricArrowMask must cover the promotion badge corner slot on destination square e8!
+        val mask = GeometricArrowMask.buildMask(
+            DuckVisionEngine.BOARD_SIZE,
+            "white",
+            listOf(knightPromo),
+            showArrows = true
+        )
+        assertNotNull(mask)
+        val cell = DuckVisionEngine.BOARD_SIZE / 8f
+        val e8Vis = ChessPosition.squareToVisualIndex(ChessPosition.parseSquare("e8"), "white")
+        val bx = (((e8Vis % 8) + 0.5f + 0.21f) * cell).toInt().coerceIn(0, DuckVisionEngine.BOARD_SIZE - 1)
+        val by = (((e8Vis / 8) + 0.5f - 0.21f) * cell).toInt().coerceIn(0, DuckVisionEngine.BOARD_SIZE - 1)
+        assertTrue("Promotion corner badge center must be masked in GeometricArrowMask", mask!![by * DuckVisionEngine.BOARD_SIZE + bx])
+
+        // Bitboard fallback on pawn promotion must resolve to Queen promotion instead of failing with AMBIGUOUS!
+        val prePromo = ChessPosition.fromFen("8/4P1k1/8/8/8/8/6K1/8 w - - 0 1")!!
+        val postPromo = prePromo.applyUci("e7e8q")!!
+        val tracker = GameStateTracker()
+        tracker.reset(prePromo)
+        val bitboardRes = tracker.reconcileOccupancyAndColors(
+            whiteMask = postPromo.whiteBitboard,
+            blackMask = postPromo.blackBitboard
+        )
+        assertEquals(GameStateTracker.Outcome.ADVANCED, bitboardRes.outcome)
+        assertEquals("e7e8q", bitboardRes.lastMoveUci)
+
+        // UI-only settings change must NOT trigger unnecessary Stockfish reanalysis
+        val base = LiveSettings()
+        val uiOnlyChanged = base.copy(showOverlayArrows = false, arrowOpacityPercent = 70, inAppChessUrl = "https://lichess.org")
+        val engineChanged = base.copy(elo = 1800)
+        assertFalse(uiOnlyChanged.requiresEngineReanalysis(base))
+        assertTrue(engineChanged.requiresEngineReanalysis(base))
     }
 }

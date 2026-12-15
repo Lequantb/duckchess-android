@@ -9,9 +9,9 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Rasterizes active overlay arrows, wide triangle heads, glows, and corner badges
- * into a canonical 384x384 boolean mask so MediaProjection frames containing
- * our own overlay never pollute piece recognition.
+ * Rasterizes active overlay arrows, wide triangle heads, glows, premove square tint borders,
+ * and corner badges (★ / ✓ / !! / =Q / =N) into a canonical 384x384 boolean mask so
+ * MediaProjection frames containing our own overlay never pollute piece or highlight recognition.
  */
 object GeometricArrowMask {
     fun buildMask(
@@ -23,7 +23,7 @@ object GeometricArrowMask {
         if (!showArrows || suggestions.isEmpty()) return null
         val mask = BooleanArray(boardSize * boardSize)
         val cell = boardSize / 8f
-        val badgeRadius = max(7f, cell * 0.24f) + 4f
+        val badgeRadius = max(7f, cell * 0.23f) + 3.5f
 
         for (s in suggestions) {
             if (s.move.length < 4) continue
@@ -39,7 +39,10 @@ object GeometricArrowMask {
             val y2 = ((toVis / 8) + 0.5f) * cell
 
             if (s.category == MoveCategory.PREMOVE) {
-                // Premove tints origin and destination squares; mask arrow shaft + head
+                // BoardOverlayView tints origin and destination squares; mask their background border
+                // sampling region + arrow shaft + head while preserving interior piece silhouettes.
+                paintSquareTintBorder(mask, boardSize, fromVis, cell)
+                paintSquareTintBorder(mask, boardSize, toVis, cell)
                 paintCapsule(mask, boardSize, x1, y1, x2, y2, max(4.5f, cell * 0.08f) + 2.5f)
             } else {
                 val shaftHalfW = if (s.category == MoveCategory.BRILLIANT) {
@@ -73,14 +76,48 @@ object GeometricArrowMask {
                 )
             }
 
-            // Corner marker badge (★ / ✓ / !!)
-            if (s.category != MoveCategory.PREMOVE) {
+            // Corner marker badge (★ / ✓ / !! / =Q / =N / =R / =B)
+            if (s.category != MoveCategory.PREMOVE || s.promotionPieceChar() != null) {
                 val badgeX = x2 + cell * 0.21f
                 val badgeY = y2 - cell * 0.21f
-                paintCircle(mask, boardSize, badgeX, badgeY, badgeRadius)
+                paintCircle(mask, boardSize, badgeX, badgeY, max(badgeRadius, cell * 0.23f))
             }
         }
         return mask
+    }
+
+    private fun paintSquareTintBorder(
+        mask: BooleanArray,
+        boardSize: Int,
+        visIdx: Int,
+        cell: Float
+    ) {
+        val col = visIdx % 8
+        val row = visIdx / 8
+        val x0 = (col * cell).roundToInt().coerceIn(0, boardSize - 1)
+        val x1 = ((col + 1) * cell).roundToInt().coerceIn(x0 + 1, boardSize)
+        val y0 = (row * cell).roundToInt().coerceIn(0, boardSize - 1)
+        val y1 = ((row + 1) * cell).roundToInt().coerceIn(y0 + 1, boardSize)
+        val border = max(7, (cell * 0.165f).roundToInt())
+
+        for (y in y0 until y1) {
+            val rowOff = y * boardSize
+            val onTopOrBot = (y - y0) < border || (y1 - 1 - y) < border
+            if (onTopOrBot) {
+                for (x in x0 until x1) {
+                    mask[rowOff + x] = true
+                }
+            } else {
+                val leftEnd = min(x1, x0 + border)
+                for (x in x0 until leftEnd) {
+                    mask[rowOff + x] = true
+                }
+                val rightStart = max(x0, x1 - border)
+                for (x in rightStart until x1) {
+                    mask[rowOff + x] = true
+                }
+            }
+        }
     }
 
     private fun paintTriangle(

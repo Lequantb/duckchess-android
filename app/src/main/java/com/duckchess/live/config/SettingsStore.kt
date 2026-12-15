@@ -3,6 +3,8 @@ package com.duckchess.live.config
 import android.content.Context
 import android.content.SharedPreferences
 import com.duckchess.live.model.LiveSettings
+import com.duckchess.live.model.LiveStateRepository
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 interface SettingsListener {
@@ -74,6 +76,15 @@ class SettingsStore private constructor(context: Context) {
         private const val KEY_SHOW_EVAL_BAR = "display_show_eval_bar"
         private const val KEY_IN_APP_URL = "in_app_chess_url"
         private const val DEFAULT_IN_APP_URL = "https://www.chess.com/play/online"
+        const val THEME_BANK_FILENAME = "theme_bank_v1.json"
+
+        fun clearLearnedThemesOnDisk(context: Context) {
+            try {
+                File(context.applicationContext.filesDir, THEME_BANK_FILENAME).delete()
+            } catch (_: Throwable) {
+            }
+            LiveStateRepository.notifyThemesCleared()
+        }
 
         @Volatile
         private var instance: SettingsStore? = null

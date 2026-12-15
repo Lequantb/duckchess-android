@@ -13,8 +13,14 @@ import android.os.Bundle
  * (can be launched from LiveMainActivity OR directly from FloatingHudView over another app).
  */
 class ProjectionRequestActivity : Activity() {
+    private var requestLaunched = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestLaunched = savedInstanceState?.getBoolean(KEY_REQUEST_LAUNCHED, false) ?: false
+        if (requestLaunched) {
+            return
+        }
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mgr == null) {
             finish()
@@ -25,7 +31,14 @@ class ProjectionRequestActivity : Activity() {
         } else {
             mgr.createScreenCaptureIntent()
         }
+        requestLaunched = true
+        @Suppress("DEPRECATION")
         startActivityForResult(captureIntent, REQ_CAPTURE)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_REQUEST_LAUNCHED, requestLaunched)
     }
 
     @Deprecated("Deprecated in Java")
@@ -48,6 +61,7 @@ class ProjectionRequestActivity : Activity() {
 
     companion object {
         private const val REQ_CAPTURE = 4102
+        private const val KEY_REQUEST_LAUNCHED = "key_projection_request_launched"
 
         fun launch(context: Context) {
             val i = Intent(context, ProjectionRequestActivity::class.java).apply {

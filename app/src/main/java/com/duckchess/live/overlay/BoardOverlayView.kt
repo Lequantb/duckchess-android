@@ -6,6 +6,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.os.Build
 import android.view.View
 import com.duckchess.live.chess.ChessPosition
 import com.duckchess.live.model.EvalScore
@@ -21,8 +23,8 @@ import kotlin.math.sin
 /**
  * Full-screen transparent overlay that draws:
  * - Stockfish arrows (!! glowing cyan, ★ lime, ✓ emerald, red premove)
+ * - Promotion piece callout badges (=Q / =N / =R / =B)
  * - Adaptive EvalBar (vertical when margin >= 22dp, sleek horizontal when board is full-width)
- * - Optional manual region edit box (⌖)
  *
  * Compensates for notch/status-bar offset via getLocationOnScreen() on every draw & touch.
  */
@@ -45,6 +47,11 @@ class BoardOverlayView(context: Context) : View(context) {
         color = Color.WHITE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+    }
+    private val promoTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        isFakeBoldText = true
     }
     private val evalTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = dp(9.5f)
@@ -117,8 +124,15 @@ class BoardOverlayView(context: Context) : View(context) {
         this.showArrows = showArrows
         this.showEvalBar = showEvalBar
         this.arrowAlpha = ((arrowOpacityPercent.coerceIn(20, 100) / 100f) * 255f).toInt().coerceIn(40, 255)
-        this.suppressArrowsTemporarily = false
         invalidate()
+    }
+
+    private fun effectiveAlpha(baseAlpha: Int): Int {
+        return if (!useLocalContainerBounds && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (baseAlpha * 1.18f).coerceAtMost(255f).toInt().coerceIn(0, 255)
+        } else {
+            baseAlpha.coerceIn(0, 255)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -155,13 +169,21 @@ class BoardOverlayView(context: Context) : View(context) {
         // Arrows
         if (!showArrows || suppressArrowsTemporarily || suggestions.isEmpty()) return
         val cell = min(bw, bh) / 8f
+        val drawArrowAlpha = effectiveAlpha(arrowAlpha)
 
         // Draw from back to front so top suggestion renders on top
         for (idx in suggestions.indices.reversed()) {
             val s = suggestions[idx]
             if (s.move.length < 4) continue
+            val fromTo = s.move.substring(0, 4)
             val p1 = squareCenter(s.move.substring(0, 2), left, top, bw, bh) ?: continue
             val p2 = squareCenter(s.move.substring(2, 4), left, top, bw, bh) ?: continue
+            val promoBadge = s.promotionBadgeLabel()
+            val dupRank = if (promoBadge != null) {
+                (0 until idx).count {
+                    suggestions[it].move.length >= 4 && suggestions[it].move.substring(0, 4) == fromTo
+                }
+            } else 0
 
             val (baseColor, widthScale) = when (s.category) {
                 MoveCategory.BRILLIANT -> Color.rgb(38, 194, 163) to 0.125f
@@ -171,8 +193,8 @@ class BoardOverlayView(context: Context) : View(context) {
             }
 
             if (s.category == MoveCategory.PREMOVE) {
-                drawSquareTint(canvas, s.move.substring(0, 2), left, top, bw, bh, Color.argb(65, 246, 68, 78))
-                drawSquareTint(canvas, s.move.substring(2, 4), left, top, bw, bh, Color.argb(105, 246, 68, 78))
+                drawSquareTint(canvas, s.move.substring(0, 2), left, top, bw, bh, Color.argb(effectiveAlpha(65), 246, 68, 78))
+                drawSquareTint(canvas, s.move.substring(2, 4), left, top, bw, bh, Color.argb(effectiveAlpha(105), 246, 68, 78))
             }
 
             val dx = p2[0] - p1[0]
@@ -182,22 +204,31 @@ class BoardOverlayView(context: Context) : View(context) {
             val ux = dx / len
             val uy = dy / len
 
-            val tipX = p2[0] - ux * (cell * 0.13f)
-            val tipY = p2[1] - uy * (cell * 0.13f)
+            val perpShift = if (dupRank > 0) {
+                (if (dupRank % 2 == 1) 1f else -1f) * ((dupRank + 1) / 2) * (cell * 0.055f)
+            } else 0f
+            val sx1 = p1[0] - uy * perpShift
+            val sy1 = p1[1] + ux * perpShift
+            val sx2 = p2[0] - uy * perpShift
+            val sy2 = p2[1] + ux * perpShift
+
+            val tipBack = cell * (0.13f + 0.04f * min(2, dupRank))
+            val tipX = sx2 - ux * tipBack
+            val tipY = sy2 - uy * tipBack
             val lineEndX = tipX - ux * (cell * 0.23f)
             val lineEndY = tipY - uy * (cell * 0.23f)
 
             if (s.category == MoveCategory.BRILLIANT) {
                 glowPaint.color = baseColor
-                glowPaint.alpha = (arrowAlpha * 0.28f).toInt().coerceIn(20, 90)
+                glowPaint.alpha = effectiveAlpha((arrowAlpha * 0.28f).toInt().coerceIn(20, 90))
                 glowPaint.strokeWidth = max(dp(7f), cell * widthScale * 2.1f)
-                canvas.drawLine(p1[0], p1[1], lineEndX, lineEndY, glowPaint)
+                canvas.drawLine(sx1, sy1, lineEndX, lineEndY, glowPaint)
             }
 
             linePaint.color = baseColor
-            linePaint.alpha = arrowAlpha
+            linePaint.alpha = drawArrowAlpha
             linePaint.strokeWidth = max(dp(3.5f), cell * widthScale)
-            canvas.drawLine(p1[0], p1[1], lineEndX, lineEndY, linePaint)
+            canvas.drawLine(sx1, sy1, lineEndX, lineEndY, linePaint)
 
             val nx = -uy * (cell * 0.20f)
             val ny = ux * (cell * 0.20f)
@@ -208,24 +239,77 @@ class BoardOverlayView(context: Context) : View(context) {
                 close()
             }
             fillPaint.color = baseColor
-            fillPaint.alpha = arrowAlpha
+            fillPaint.alpha = drawArrowAlpha
             canvas.drawPath(head, fillPaint)
 
-            // Marker badge
-            val marker = when {
-                s.category == MoveCategory.BRILLIANT -> "!!"
-                s.category == MoveCategory.BEST && idx == 0 -> "★"
-                s.category == MoveCategory.BEST || s.category == MoveCategory.GOOD -> "✓"
-                else -> ""
-            }
-            if (marker.isNotEmpty()) {
-                drawMarkerBadge(canvas, p2[0], p2[1], cell, marker, baseColor)
+            if (promoBadge != null) {
+                drawPromotionBadge(canvas, p2[0], p2[1], cell, promoBadge, s.promotionPieceChar(), dupRank)
+            } else {
+                // Marker badge
+                val marker = when {
+                    s.category == MoveCategory.BRILLIANT -> "!!"
+                    s.category == MoveCategory.BEST && idx == 0 -> "★"
+                    s.category == MoveCategory.BEST || s.category == MoveCategory.GOOD -> "✓"
+                    else -> ""
+                }
+                if (marker.isNotEmpty()) {
+                    drawMarkerBadge(canvas, p2[0], p2[1], cell, marker, baseColor)
+                }
             }
         }
     }
 
+    private fun drawPromotionBadge(
+        canvas: Canvas,
+        ex: Float,
+        ey: Float,
+        cell: Float,
+        promoBadge: String,
+        promoChar: Char?,
+        dupRank: Int
+    ) {
+        // Strictly within corner badge slot (ex + 0.21*cell, ey - 0.21*cell) with radius <= 0.21*cell
+        // so GeometricArrowMask 100% neutralizes it during MediaProjection capture.
+        val slotCx = ex + cell * 0.21f
+        val slotCy = ey - cell * 0.21f
+        val shift = if (dupRank > 0) {
+            (if (dupRank % 2 == 1) -1f else 1f) * (cell * 0.045f)
+        } else 0f
+        val r = if (dupRank > 0) {
+            (cell * 0.16f).coerceAtMost(cell * 0.165f)
+        } else {
+            (cell * 0.195f).coerceAtMost(cell * 0.21f)
+        }
+        val cx = slotCx + shift
+        val cy = slotCy
+
+        val accentColor = when (promoChar) {
+            'n' -> Color.parseColor("#26C2A3")
+            'r' -> Color.parseColor("#64B5F6")
+            'b' -> Color.parseColor("#FFB74D")
+            else -> Color.parseColor("#FFD54F")
+        }
+
+        fillPaint.color = Color.parseColor("#141911")
+        fillPaint.alpha = effectiveAlpha(248)
+        canvas.drawCircle(cx, cy, r, fillPaint)
+
+        badgeStrokePaint.color = accentColor
+        badgeStrokePaint.alpha = effectiveAlpha(250)
+        badgeStrokePaint.strokeWidth = max(1.6f, cell * 0.032f)
+        canvas.drawCircle(cx, cy, r, badgeStrokePaint)
+        badgeStrokePaint.color = Color.argb(235, 255, 255, 255)
+
+        promoTextPaint.color = accentColor
+        promoTextPaint.alpha = 255
+        promoTextPaint.textSize = max(dp(7.5f), r * 1.02f).coerceAtMost(r * 1.18f)
+        val fm = promoTextPaint.fontMetrics
+        val baseline = cy - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(promoBadge, cx, baseline, promoTextPaint)
+    }
+
     private fun drawMarkerBadge(canvas: Canvas, ex: Float, ey: Float, cell: Float, marker: String, fallbackColor: Int) {
-        val r = max(dp(7f), cell * 0.17f)
+        val r = max(dp(7f), cell * 0.17f).coerceAtMost(cell * 0.21f)
         val cx = ex + cell * 0.21f
         val cy = ey - cell * 0.21f
         val fill = when (marker) {
@@ -235,8 +319,9 @@ class BoardOverlayView(context: Context) : View(context) {
             else -> fallbackColor
         }
         fillPaint.color = fill
-        fillPaint.alpha = 242
+        fillPaint.alpha = effectiveAlpha(242)
         canvas.drawCircle(cx, cy, r, fillPaint)
+        badgeStrokePaint.color = Color.argb(effectiveAlpha(235), 255, 255, 255)
         badgeStrokePaint.strokeWidth = max(1.5f, cell * 0.025f)
         canvas.drawCircle(cx, cy, r, badgeStrokePaint)
 
@@ -295,11 +380,12 @@ class BoardOverlayView(context: Context) : View(context) {
             val bx = left - gap - barThickness
             val rect = RectF(bx, top, bx + barThickness, top + bh)
             fillPaint.color = Color.parseColor("#262421")
-            fillPaint.alpha = 235
+            fillPaint.alpha = effectiveAlpha(235)
             canvas.drawRoundRect(rect, dp(4f), dp(4f), fillPaint)
 
             val whiteH = bh * whiteFrac
             fillPaint.color = Color.parseColor("#F0F2EC")
+            fillPaint.alpha = effectiveAlpha(245)
             if (orientation == "white") {
                 canvas.drawRoundRect(RectF(bx, top + bh - whiteH, bx + barThickness, top + bh), dp(3f), dp(3f), fillPaint)
             } else {
@@ -315,11 +401,12 @@ class BoardOverlayView(context: Context) : View(context) {
             val by = if (top >= barH + gap + dp(4f)) top - barH - gap else top + bh + gap
             val rect = RectF(left + dp(2f), by, left + bw - dp(2f), by + barH)
             fillPaint.color = Color.parseColor("#262421")
-            fillPaint.alpha = 235
+            fillPaint.alpha = effectiveAlpha(235)
             canvas.drawRoundRect(rect, dp(4f), dp(4f), fillPaint)
 
             val whiteW = rect.width() * whiteFrac
             fillPaint.color = Color.parseColor("#F0F2EC")
+            fillPaint.alpha = effectiveAlpha(245)
             canvas.drawRoundRect(RectF(rect.left, rect.top, rect.left + whiteW, rect.bottom), dp(4f), dp(4f), fillPaint)
 
             evalTextPaint.color = Color.parseColor("#D9FF61")

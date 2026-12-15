@@ -38,12 +38,17 @@ import com.duckchess.live.model.LiveStateListener
 import com.duckchess.live.model.LiveStateRepository
 import com.duckchess.live.model.LiveStatusSnapshot
 import com.duckchess.live.service.LiveAnalyzerService
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Single-screen Live-Only Control Center for Android.
  */
 class LiveMainActivity : AppCompatActivity(), LiveStateListener {
     private lateinit var settingsStore: SettingsStore
+    private lateinit var updateBanner: LinearLayout
+    private lateinit var updateBannerText: TextView
     private lateinit var toggleBtn: Button
     private lateinit var syncBtn: Button
     private lateinit var statusLabel: TextView
@@ -53,6 +58,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
     private lateinit var eloSeek: SeekBar
     private lateinit var whiteSpinner: Spinner
     private lateinit var blackSpinner: Spinner
+    private var isTrackingEloSeek = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,6 +74,17 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
 
         setContentView(buildContentView())
         LiveStateRepository.addListener(this)
+        checkForGitHubUpdateOnce(currentAppVersionName())
+    }
+
+    private fun currentAppVersionName(): String {
+        return try {
+            @Suppress("DEPRECATION")
+            val raw = packageManager.getPackageInfo(packageName, 0).versionName
+            raw?.trim()?.removePrefix("v")?.removePrefix("V")?.takeIf { it.isNotEmpty() } ?: "2.3"
+        } catch (_: Throwable) {
+            "2.3"
+        }
     }
 
     override fun onResume() {
@@ -79,10 +96,12 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
 
     private fun syncControlsFromSettings() {
         val cur = settingsStore.settings
-        val eloVal = cur.elo ?: 3200
-        eloLabel.text = if (cur.elo == null) "Tối đa" else "$eloVal"
-        val targetProg = ((eloVal - 1320) / 50).coerceIn(0, eloSeek.max)
-        if (eloSeek.progress != targetProg) eloSeek.progress = targetProg
+        if (!isTrackingEloSeek) {
+            val eloVal = cur.elo ?: 3200
+            eloLabel.text = if (cur.elo == null) "Tối đa" else "$eloVal"
+            val targetProg = ((eloVal - 1320) / 50).coerceIn(0, eloSeek.max)
+            if (eloSeek.progress != targetProg) eloSeek.progress = targetProg
+        }
 
         val wIdx = OpeningBook.WHITE_OPENINGS.indexOfFirst { it.key == cur.whiteOpeningKey }.coerceAtLeast(0)
         if (whiteSpinner.selectedItemPosition != wIdx) whiteSpinner.setSelection(wIdx, false)
@@ -130,8 +149,9 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
         })
+        val verName = currentAppVersionName()
         titleCol.addView(TextView(this).apply {
-            text = "ANDROID LIVE ANALYZER · v2.2 (AUTO)"
+            text = "ANDROID LIVE ANALYZER · v$verName (AUTO)"
             setTextColor(Color.parseColor("#8FA17D"))
             textSize = 10.5f
             letterSpacing = 0.08f
@@ -147,6 +167,31 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         }
         header.addView(gearBtn, LinearLayout.LayoutParams(dp(42), dp(42)))
         root.addView(header)
+
+        // GitHub Release Update Notification Banner (default GONE, shown only when newer release exists)
+        updateBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            background = cardBg("#1F2A14", "#A4CC42", 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        updateBannerText = TextView(this).apply {
+            text = ""
+            setTextColor(Color.parseColor("#D9FF61"))
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+        }
+        updateBanner.addView(
+            updateBannerText,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        root.addView(updateBanner)
+        cachedUpdateInfo?.let { bindUpdateBanner(it) }
 
         // Action & Status Card
         val actionCard = makeCard()
@@ -187,9 +232,11 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             setTextColor(Color.parseColor("#E8EBE2"))
             background = cardBg("#22291D", "#3A4630", 10)
             setOnClickListener {
-                startService(Intent(this@LiveMainActivity, LiveAnalyzerService::class.java).apply {
-                    action = LiveAnalyzerService.ACTION_SYNC_NOW
-                })
+                if (LiveAnalyzerService.isRunning()) {
+                    startService(Intent(this@LiveMainActivity, LiveAnalyzerService::class.java).apply {
+                        action = LiveAnalyzerService.ACTION_SYNC_NOW
+                    })
+                }
             }
         }
         btnRow.addView(toggleBtn, LinearLayout.LayoutParams(0, dp(42), 1.7f).apply { marginEnd = dp(8) })
@@ -249,12 +296,22 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = 1320 + p * 50
                     eloLabel.text = if (v >= 3200) "Tối đa" else "$v"
-                    if (fromUser) {
-                        settingsStore.update { it.copy(elo = if (v >= 3200) null else v.coerceIn(1320, 3190)) }
+                }
+
+                override fun onStartTrackingTouch(sb: SeekBar?) {
+                    isTrackingEloSeek = true
+                }
+
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    isTrackingEloSeek = false
+                    val p = sb?.progress ?: return
+                    val v = 1320 + p * 50
+                    val nextElo = if (v >= 3200) null else v.coerceIn(1320, 3190)
+                    eloLabel.text = if (nextElo == null) "Tối đa" else "$nextElo"
+                    if (settingsStore.settings.elo != nextElo) {
+                        settingsStore.update { it.copy(elo = nextElo) }
                     }
                 }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
         teachCard.addView(eloSeek)
@@ -393,10 +450,18 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         box.addView(arrowsCb)
         box.addView(evalCb)
 
-        box.addView(makeLabel("ĐỘ ĐẬM MŨI TÊN (${cfg.arrowOpacityPercent}%)"))
+        val opacityLabel = makeLabel("ĐỘ ĐẬM MŨI TÊN (${cfg.arrowOpacityPercent}%)")
+        box.addView(opacityLabel)
         val alphaSeek = SeekBar(this).apply {
             max = 80
             progress = (cfg.arrowOpacityPercent - 20).coerceIn(0, 80)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    opacityLabel.text = "ĐỘ ĐẬM MŨI TÊN (${20 + p}%)"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
         }
         box.addView(alphaSeek)
 
@@ -406,9 +471,7 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
             setTextColor(Color.parseColor("#FF7A70"))
             background = cardBg("#231A1A", "#523232", 8)
             setOnClickListener {
-                startService(Intent(this@LiveMainActivity, LiveAnalyzerService::class.java).apply {
-                    action = LiveAnalyzerService.ACTION_CLEAR_THEMES
-                })
+                SettingsStore.clearLearnedThemesOnDisk(this@LiveMainActivity)
                 text = "Đã xoá bộ nhớ giao diện (0/12)"
             }
         }
@@ -505,10 +568,131 @@ class LiveMainActivity : AppCompatActivity(), LiveStateListener {
         }
     }
 
+    private fun bindUpdateBanner(info: ReleaseUpdateInfo) {
+        if (!this::updateBanner.isInitialized) return
+        updateBannerText.text = "🔔 Đã có bản mới v${info.cleanVersion} · Bấm tải cập nhật"
+        updateBanner.setOnClickListener {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+            } catch (_: Throwable) {
+            }
+        }
+        updateBanner.visibility = View.VISIBLE
+    }
+
+    private fun checkForGitHubUpdateOnce(localVer: String) {
+        cachedUpdateInfo?.let {
+            bindUpdateBanner(it)
+            return
+        }
+        synchronized(LiveMainActivity::class.java) {
+            if (updateCheckStarted) return
+            updateCheckStarted = true
+        }
+        Thread({
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL(GITHUB_LATEST_RELEASE_API)
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "duckchess-android/$localVer")
+                }
+                if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val json = JSONObject(body)
+                    val tagName = json.optString("tag_name", "").trim()
+                    val htmlUrl = json.optString("html_url", "").trim()
+                    var apkUrl = ""
+                    val assets = json.optJSONArray("assets")
+                    if (assets != null) {
+                        for (i in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(i) ?: continue
+                            val name = asset.optString("name", "")
+                            val dl = asset.optString("browser_download_url", "").trim()
+                            if (dl.isNotEmpty() &&
+                                (name.endsWith(".apk", ignoreCase = true) || dl.endsWith(".apk", ignoreCase = true))
+                            ) {
+                                apkUrl = dl
+                                break
+                            }
+                        }
+                    }
+                    val targetUrl = apkUrl.ifEmpty { htmlUrl }
+                    val isTrustedGitHubUrl = targetUrl.startsWith("https://github.com/duckconvitt/duckchess-android/") ||
+                        targetUrl.startsWith("https://objects.githubusercontent.com/")
+                    if (tagName.isNotEmpty() &&
+                        isTrustedGitHubUrl &&
+                        isRemoteVersionNewer(tagName, localVer)
+                    ) {
+                        val cleanVer = extractCleanVersion(tagName).ifEmpty {
+                            tagName.removePrefix("v").removePrefix("V")
+                        }
+                        val info = ReleaseUpdateInfo(cleanVer, targetUrl)
+                        cachedUpdateInfo = info
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                bindUpdateBanner(info)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }, "duckchess-github-update").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
+    private data class ReleaseUpdateInfo(
+        val cleanVersion: String,
+        val downloadUrl: String
+    )
+
     companion object {
         private const val REQ_MEDIA_PROJECTION = 4101
+        private const val GITHUB_LATEST_RELEASE_API =
+            "https://api.github.com/repos/duckconvitt/duckchess-android/releases/latest"
+
+        @Volatile
+        private var updateCheckStarted = false
+
+        @Volatile
+        private var cachedUpdateInfo: ReleaseUpdateInfo? = null
+
+        private fun extractCleanVersion(raw: String): String {
+            val trimmed = raw.trim().removePrefix("v").removePrefix("V")
+            return Regex("\\d+(?:\\.\\d+)*").find(trimmed)?.value ?: ""
+        }
+
+        internal fun parseSemVerTuple(raw: String): List<Int> {
+            val cleaned = extractCleanVersion(raw)
+            if (cleaned.isEmpty()) return emptyList()
+            return cleaned.split('.').mapNotNull { it.toIntOrNull() }
+        }
+
+        internal fun isRemoteVersionNewer(remoteRaw: String, localRaw: String): Boolean {
+            val remote = parseSemVerTuple(remoteRaw)
+            val local = parseSemVerTuple(localRaw)
+            if (remote.isEmpty() || local.isEmpty()) return false
+            val len = maxOf(remote.size, local.size)
+            for (i in 0 until len) {
+                val r = remote.getOrElse(i) { 0 }
+                val l = local.getOrElse(i) { 0 }
+                if (r != l) return r > l
+            }
+            return false
+        }
     }
 }

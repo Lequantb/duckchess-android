@@ -48,22 +48,31 @@ object MoveQualityClassifier {
         if (minDepth < 12) return MoveCategory.BEST to null
 
         val topScore = scoreForSideToMove(pos, lines[0].evaluation) ?: return MoveCategory.BEST to null
-        val secondScore = scoreForSideToMove(pos, lines[1].evaluation) ?: return MoveCategory.BEST to null
 
         val sacrifice = isSacrifice(pos, lines[0].move)
         if (!sacrifice) return MoveCategory.BEST to null
 
-        if (topScore >= 90_000 && secondScore < 90_000) {
+        val bestNonSacAlt = lines.drop(1)
+            .filter { it.move.isNotEmpty() && it.evaluation != null && !isSacrifice(pos, it.move) }
+            .maxByOrNull { scoreForSideToMove(pos, it.evaluation) ?: Int.MIN_VALUE }
+        val compareLine = bestNonSacAlt ?: lines[1]
+        val compareScore = scoreForSideToMove(pos, compareLine.evaluation) ?: return MoveCategory.BEST to null
+
+        if (topScore >= 90_000 && compareScore < 90_000) {
             return MoveCategory.BRILLIANT to "Thí quân ép chiếu hết bắt buộc"
         }
 
-        if (topScore >= -15 && secondScore < 400) {
-            if (topScore >= 80 && (topScore - secondScore >= 60 || secondScore <= 30)) {
+        if (topScore >= -15 && compareScore < 400) {
+            if (topScore >= 80 && (topScore - compareScore >= 60 || compareScore <= 30)) {
                 return MoveCategory.BRILLIANT to "Thí quân chính xác tạo ưu thế quyết định"
             }
-            if (topScore >= -15 && secondScore <= -150) {
+            if (topScore >= -15 && compareScore <= -150) {
                 return MoveCategory.BRILLIANT to "Thí quân thiên tài cứu ván cờ"
             }
+        }
+
+        if (topScore >= 400 && (topScore - compareScore) >= 220) {
+            return MoveCategory.BRILLIANT to "Thí quân chính xác tạo ưu thế thắng lợi"
         }
         return MoveCategory.BEST to null
     }
@@ -138,19 +147,24 @@ object MoveQualityClassifier {
     fun isSacrifice(pos: ChessPosition, moveUci: String): Boolean {
         val move = pos.parseUciMove(moveUci) ?: return false
         val piece = pos.pieceAt(move.from)
+        if (piece == '.') return false
         val kind = piece.lowercaseChar()
-        if (piece == '.' || kind == 'p' || kind == 'k') return false
 
         val moverIsWhite = pos.whiteToMove
         val captured = pos.pieceAt(move.to)
-        val capturedValue = if (captured != '.') PIECE_VALUES[captured.lowercaseChar()] ?: 0 else 0
+        val capturedValue = when {
+            captured != '.' -> PIECE_VALUES[captured.lowercaseChar()] ?: 0
+            pos.isCapture(move) -> 1
+            else -> 0
+        }
         val movedValue = PIECE_VALUES[kind] ?: 0
 
         val after = pos.applyMove(move)
         if (after.isCheckmate()) return false
 
         val replies = after.legalMoves()
-        val directCandidate = movedValue >= 3 && (movedValue - capturedValue >= 2 || capturedValue == 0)
+        val directCandidate = kind != 'p' && kind != 'k' &&
+            movedValue >= 3 && (movedValue - capturedValue >= 2 || capturedValue == 0)
         if (directCandidate) {
             for (reply in replies) {
                 if (reply.to != move.to || !after.isCapture(reply)) continue
@@ -166,7 +180,7 @@ object MoveQualityClassifier {
 
         for (sq in 0 until 64) {
             val victim = after.pieceAt(sq)
-            if (victim == '.' || victim.isUpperCase() != moverIsWhite || sq == move.to) continue
+            if (victim == '.' || victim.isUpperCase() != moverIsWhite || sq == move.to || victim.lowercaseChar() == 'k') continue
             val victimValue = PIECE_VALUES[victim.lowercaseChar()] ?: 0
             if (victimValue < 3 || capturedValue >= victimValue - 1) continue
 

@@ -15,6 +15,7 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.input.InputManager
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
@@ -24,6 +25,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Gravity
@@ -38,6 +40,8 @@ import com.duckchess.live.config.SettingsStore
 import com.duckchess.live.engine.MoveQualityClassifier
 import com.duckchess.live.engine.StockfishUciEngine
 import com.duckchess.live.model.AnalysisSnapshot
+import com.duckchess.live.model.EvalScore
+import com.duckchess.live.model.EvalType
 import com.duckchess.live.model.LiveSettings
 import com.duckchess.live.model.LiveStateRepository
 import com.duckchess.live.model.MoveCategory
@@ -51,6 +55,9 @@ import com.duckchess.live.vision.BoardDetector
 import com.duckchess.live.vision.DuckVisionEngine
 import com.duckchess.live.vision.GeometricArrowMask
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -71,10 +78,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var hudParams: WindowManager.LayoutParams? = null
 
     private var mediaProjection: MediaProjection? = null
+    private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var lastAppliedSettings: LiveSettings? = null
+    private val engineReqGen = AtomicLong(0L)
 
     @Volatile
     private var serviceAlive = false
@@ -89,10 +99,16 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var hasValidBoardSync = false
 
     @Volatile
+    private var modalOccludedActive = false
+
+    @Volatile
     private var hideOverlaysUntilMs = 0L
 
     @Volatile
     private var detectedNormRect: NormalizedRect? = null
+
+    private var cachedDetectedRegion: BoardDetector.DetectedRegion? = null
+    private var framePixelsBuffer: IntArray = IntArray(0)
 
     @Volatile
     private var currentSuggestions: List<MoveSuggestion> = emptyList()
@@ -117,9 +133,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private var syncRequestedAtMs = 0L
     private var prevFrameThumb: IntArray? = null
     private var lastEvaluatedThumb: IntArray? = null
+    private var lastFailedProbeThumb: IntArray? = null
     private var staticSinceMs = 0L
     private var lastAutoProbeMs = 0L
     private var lastHeartbeatMs = 0L
+    private var holdingPieceSinceMs = 0L
+    private var premoveQueuedSinceMs = 0L
+    private var liveFrameVerifyCounter = 0
     private var needsFollowUpCheck = false
     private var arrowsTemporarilySuppressed = false
     private var arrowSuppressedOnceForCurrentMove = false
@@ -130,6 +150,19 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
     @Volatile
     private var overlayBaselineRefreshAtMs = 0L
+
+    private val themeClearListener: () -> Unit = {
+        val h = captureHandler
+        if (h != null) {
+            h.post {
+                vision.clearThemeBank()
+                LiveStateRepository.update { it.copy(learnedThemeCount = 0) }
+            }
+        } else {
+            vision.clearThemeBank()
+            LiveStateRepository.update { it.copy(learnedThemeCount = 0) }
+        }
+    }
 
     private val failsafeUnsuppressArrowsRunnable = Runnable {
         arrowsTemporarilySuppressed = false
@@ -156,18 +189,23 @@ class LiveAnalyzerService : Service(), SettingsListener {
         instance = this
         serviceAlive = true
         settingsStore = SettingsStore.get(this)
+        lastAppliedSettings = settingsStore.settings
         stockfish = StockfishUciEngine(this)
-        vision = DuckVisionEngine(File(filesDir, "theme_bank_v1.json"))
+        vision = DuckVisionEngine(File(filesDir, SettingsStore.THEME_BANK_FILENAME))
+        LiveStateRepository.addThemeClearListener(themeClearListener)
         displayManager = getSystemService(DISPLAY_SERVICE) as? DisplayManager
         displayManager?.registerDisplayListener(displayListener, mainHandler)
 
         createOverlayWindows()
+        if (!serviceAlive) {
+            return
+        }
         updateOverlayVisibilityForHostApp(LiveStateRepository.isMainActivityVisible)
         LiveStateRepository.onMainActivityVisibilityChanged = { inHostApp ->
             mainHandler.post {
                 updateOverlayVisibilityForHostApp(inHostApp)
             }
-            if (!inHostApp && mediaProjection != null) {
+            if (!inHostApp && mediaProjection != null && LiveStateRepository.current.hasProjection) {
                 triggerCleanSync(180L)
             }
         }
@@ -175,6 +213,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         LiveStateRepository.update {
             it.copy(
                 serviceRunning = true,
+                isModalOccluded = false,
                 learnedThemeCount = vision.learnedThemeCount,
                 statusMessage = "Đang chờ cấp quyền quay màn hình…"
             )
@@ -187,19 +226,26 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_SYNC_NOW -> {
-                triggerCleanSync(manualUserRequest = true)
-                return START_STICKY
+                if (mediaProjection == null || !LiveStateRepository.current.hasProjection) {
+                    ProjectionRequestActivity.launch(this)
+                } else {
+                    triggerCleanSync(manualUserRequest = true)
+                }
+                return START_NOT_STICKY
             }
             ACTION_CLEAR_THEMES -> {
-                vision.clearThemeBank()
-                LiveStateRepository.update { it.copy(learnedThemeCount = 0) }
-                return START_STICKY
+                SettingsStore.clearLearnedThemesOnDisk(this)
+                return START_NOT_STICKY
             }
             ACTION_START_PROJECTION -> {
                 val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -209,13 +255,29 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     startAsForeground()
                     startScreenCapture(code, data)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onSettingsChanged(settings: LiveSettings) {
+        val prev = lastAppliedSettings
+        lastAppliedSettings = settings
+        val needReanalysis = settings.requiresEngineReanalysis(prev)
+
+        if (!needReanalysis && prev?.showOverlayArrows != settings.showOverlayArrows) {
+            captureHandler?.post {
+                currentArrowMask = GeometricArrowMask.buildMask(
+                    DuckVisionEngine.BOARD_SIZE,
+                    vision.orientation,
+                    currentSuggestions,
+                    settings.showOverlayArrows
+                )
+                overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
+            }
+        }
+
         mainHandler.post {
             val snap = LiveStateRepository.current
             boardOverlayView?.updateDisplay(
@@ -228,9 +290,19 @@ class LiveAnalyzerService : Service(), SettingsListener {
             )
             floatingHudView?.render(snap)
         }
-        // Re-analyze current position immediately when Elo / Opening / Depth changes
-        if (mediaProjection != null && gameTracker.position.toFen() == LiveStateRepository.current.fen) {
-            runEngineForCurrentPosition()
+
+        // Only re-run Stockfish on worker handler when engine parameters actually changed
+        if (needReanalysis) {
+            captureHandler?.post {
+                if (serviceAlive &&
+                    mediaProjection != null &&
+                    hasValidBoardSync &&
+                    !modalOccludedActive &&
+                    !gameTracker.position.isGameOver()
+                ) {
+                    runEngineForCurrentPosition()
+                }
+            }
         }
     }
 
@@ -264,6 +336,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun createOverlayWindows() {
+        if (!Settings.canDrawOverlays(this)) {
+            serviceAlive = false
+            stopSelf()
+            return
+        }
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         windowManager = wm
         refreshScreenMetrics()
@@ -296,6 +373,18 @@ class LiveAnalyzerService : Service(), SettingsListener {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            // Fix Bug #9: Android 12–15 (API 31+) blocks 100% of pass-through touches under
+            // TYPE_APPLICATION_OVERLAY windows unless window alpha <= maximumObscuringOpacityForTouch (0.8f)!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val maxOp = (getSystemService(Context.INPUT_SERVICE) as? InputManager)
+                    ?.maximumObscuringOpacityForTouch ?: 0.8f
+                alpha = (maxOp * 0.95f).coerceIn(0.35f, 0.78f)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         wm.addView(arrowView, aParams)
         boardOverlayView = arrowView
@@ -311,6 +400,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
             gravity = Gravity.TOP or Gravity.START
             x = 24
             y = 140
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
         val hud = FloatingHudView(
             this,
@@ -319,7 +413,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             settingsStore,
             object : FloatingHudView.Callbacks {
                 override fun onSyncClicked() {
-                    if (mediaProjection == null) {
+                    if (mediaProjection == null || !LiveStateRepository.current.hasProjection) {
                         ProjectionRequestActivity.launch(this@LiveAnalyzerService)
                     } else {
                         triggerCleanSync(manualUserRequest = true)
@@ -332,7 +426,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
 
                 override fun onOpenInAppWebClicked() {
                     InAppChessActivity.launch(this@LiveAnalyzerService, fromService = true)
-                    stopSelf()
+                    mainHandler.postDelayed({ stopSelf() }, 150L)
                 }
             }
         )
@@ -378,7 +472,18 @@ class LiveAnalyzerService : Service(), SettingsListener {
         stopCaptureOnly()
         refreshScreenMetrics()
         val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager ?: return
-        val proj = mgr.getMediaProjection(resultCode, resultData) ?: return
+        val proj = try {
+            mgr.getMediaProjection(resultCode, resultData)
+        } catch (_: SecurityException) {
+            LiveStateRepository.update {
+                it.copy(
+                    hasProjection = false,
+                    statusMessage = "Quyền quay màn hình đã hết hạn — bấm ↻ để cấp lại"
+                )
+            }
+            mainHandler.post { floatingHudView?.render(LiveStateRepository.current) }
+            null
+        } ?: return
         mediaProjection = proj
 
         val thread = HandlerThread("duckchess-capture").apply { start() }
@@ -387,19 +492,48 @@ class LiveAnalyzerService : Service(), SettingsListener {
         captureHandler = handler
 
         // Android 14+ (API 34+) REQUIRES registerCallback BEFORE createVirtualDisplay
-        proj.registerCallback(object : MediaProjection.Callback() {
+        val cb = object : MediaProjection.Callback() {
             override fun onStop() {
+                try {
+                    proj.unregisterCallback(this)
+                } catch (_: Exception) {
+                }
+                if (projectionCallback === this) {
+                    projectionCallback = null
+                }
+                try {
+                    virtualDisplay?.release()
+                } catch (_: Exception) {
+                }
+                virtualDisplay = null
+                try {
+                    imageReader?.close()
+                } catch (_: Exception) {
+                }
+                imageReader = null
+                if (mediaProjection === proj) {
+                    mediaProjection = null
+                }
+                releaseLatestFrameBitmap()
+                hasValidBoardSync = false
+                modalOccludedActive = false
+                engineReqGen.incrementAndGet()
+                stockfish.stopCurrentSearch()
                 mainHandler.post {
+                    restoreOverlaysAfterSync()
                     LiveStateRepository.update {
                         it.copy(
                             hasProjection = false,
+                            isModalOccluded = false,
                             statusMessage = "Quyền quay màn hình đã dừng — bấm ↻ để cấp lại"
                         )
                     }
                     floatingHudView?.render(LiveStateRepository.current)
                 }
             }
-        }, handler)
+        }
+        projectionCallback = cb
+        proj.registerCallback(cb, handler)
 
         capW = min(720, max(480, realScreenW / 2))
         capH = ((capW.toFloat() * realScreenH) / realScreenW).roundToInt().coerceAtLeast(360)
@@ -420,6 +554,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         LiveStateRepository.update {
             it.copy(
                 hasProjection = true,
+                isModalOccluded = false,
                 statusMessage = if (LiveStateRepository.isMainActivityVisible) {
                     "Đã bật theo dõi — hãy mở app cờ để bắt đầu"
                 } else {
@@ -453,6 +588,26 @@ class LiveAnalyzerService : Service(), SettingsListener {
         }
     }
 
+    private fun setHudTouchable(touchable: Boolean) {
+        val wm = windowManager ?: return
+        val hud = floatingHudView ?: return
+        val hp = hudParams ?: return
+        val desiredFlags = if (touchable) {
+            hp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            hp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        if (hp.flags != desiredFlags) {
+            hp.flags = desiredFlags
+            if (hud.isAttachedToWindow) {
+                try {
+                    wm.updateViewLayout(hud, hp)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     fun triggerCleanSync(delayMs: Long = 160L, manualUserRequest: Boolean = false) {
         val now = System.currentTimeMillis()
         syncRequestedAtMs = now
@@ -463,6 +618,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         mainHandler.post {
             boardOverlayView?.alpha = 0f
             floatingHudView?.alpha = 0f
+            setHudTouchable(false)
             boardOverlayView?.nudgeCompositorFlush()
             floatingHudView?.invalidate()
             val t = System.currentTimeMillis()
@@ -484,6 +640,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
         boardOverlayView?.setArrowsSuppressed(false)
         boardOverlayView?.alpha = 1f
         floatingHudView?.alpha = 1f
+        setHudTouchable(true)
         boardOverlayView?.nudgeCompositorFlush()
     }
 
@@ -549,25 +706,78 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 pendingManualSync = false
                 handleSyncFrame(bmp, isManualUserSync = isManual)
                 staticSinceMs = now
+                nextDelay = if (modalOccludedActive) 750L else if (!hasValidBoardSync) 380L else 60L
             } else if (!hasValidBoardSync) {
-                if (now - lastAutoProbeMs >= 750L) {
+                val curFullThumb = extractFullFrameThumb48(bmp)
+                val prevFailed = lastFailedProbeThumb
+                val staticFailedUnchanged = prevFailed != null &&
+                    curFullThumb != null &&
+                    maxSquareDiff48(prevFailed, curFullThumb) <= 2.5f
+                if (staticFailedUnchanged) {
+                    if (!gotFreshImage && (now - lastAutoProbeMs) >= 1400L) {
+                        lastAutoProbeMs = now
+                        requestCompositorNudge()
+                    }
+                    nextDelay = 380L
+                } else if (now - lastAutoProbeMs >= 700L) {
                     lastAutoProbeMs = now
                     requestCompositorNudge()
                     if (isFrameBlackedOut(bmp)) {
                         recordBlackFrameObservation(isBlack = true)
+                        lastFailedProbeThumb = curFullThumb
+                        nextDelay = 380L
                     } else {
                         recordBlackFrameObservation(isBlack = false)
-                        val probe = BoardDetector.locateBoard(bmp)
-                        val curThumb = extractBoardThumb48(bmp)
-                        val prevEval = lastEvaluatedThumb
-                        val moved = curThumb == null || prevEval == null || maxSquareDiff48(prevEval, curThumb) > 2.5f
-                        if (probe != null && (detectedNormRect == null || moved)) {
+                        val pixels = getFramePixels(bmp)
+                        val probe = BoardDetector.locateBoard(pixels, bmp.width, bmp.height)
+                        if (probe != null && probe.size >= 80) {
+                            val probeNorm = NormalizedRect(
+                                probe.left.toFloat() / bmp.width,
+                                probe.top.toFloat() / bmp.height,
+                                (probe.left + probe.size).toFloat() / bmp.width,
+                                (probe.top + probe.size).toFloat() / bmp.height
+                            )
+                            val curThumb = extractBoardThumb48(bmp, probeNorm)
+                            val prevEval = lastEvaluatedThumb
+                            val moved = curThumb == null || prevEval == null || maxSquareDiff48(prevEval, curThumb) > 2.5f
+                            if (detectedNormRect == null || moved) {
+                                lastFailedProbeThumb = null
+                                cachedDetectedRegion = probe
+                                triggerCleanSync(150L)
+                                nextDelay = 80L
+                            } else {
+                                lastFailedProbeThumb = curFullThumb
+                                nextDelay = 380L
+                            }
+                        } else {
+                            lastFailedProbeThumb = curFullThumb
+                            nextDelay = 380L
+                        }
+                    }
+                } else {
+                    nextDelay = 160L
+                }
+            } else if (modalOccludedActive) {
+                val curThumb = extractBoardThumb48(bmp)
+                if (curThumb != null) {
+                    val prevEval = lastEvaluatedThumb
+                    val diff = if (prevEval != null) maxSquareDiff48(prevEval, curThumb) else 999f
+                    if (diff > 2.4f) {
+                        val pixels = getFramePixels(bmp)
+                        val reg = currentRegionForFrame(bmp.width, bmp.height)
+                        if (reg != null && BoardDetector.isCenterModalOccluded(pixels, bmp.width, bmp.height, reg)) {
                             lastEvaluatedThumb = curThumb
-                            triggerCleanSync(150L)
+                        } else {
+                            modalOccludedActive = false
+                            LiveStateRepository.update { it.copy(isModalOccluded = false) }
+                            triggerCleanSync(130L)
+                            nextDelay = 60L
+                            return
                         }
                     }
                 }
-                nextDelay = 120L
+                if (!gotFreshImage) requestCompositorNudge()
+                nextDelay = 750L
             } else {
                 val curThumb = extractBoardThumb48(bmp)
                 if (curThumb != null) {
@@ -603,14 +813,26 @@ class LiveAnalyzerService : Service(), SettingsListener {
                         // Board is 100% stationary!
                         val prevEval = lastEvaluatedThumb
                         val deltaFromEvaluated = if (prevEval != null) maxSquareDiff48(prevEval, curThumb) else 999f
-                        val heartbeatDue = currentSuggestions.isEmpty() && (now - lastHeartbeatMs) >= 600L
+                        val isGameOver = gameTracker.position.isGameOver()
+                        val heartbeatDue = currentSuggestions.isEmpty() && !isGameOver && (now - lastHeartbeatMs) >= 600L
 
                         if (deltaFromEvaluated > 2.4f || needsFollowUpCheck || heartbeatDue) {
                             if (deltaFromEvaluated > 6.0f && !arrowsTemporarilySuppressed) {
                                 arrowSuppressedOnceForCurrentMove = false
                             }
                             handleLiveFrame(bmp, curThumb, now)
-                            nextDelay = if (needsFollowUpCheck) 45L else 60L
+                            nextDelay = when {
+                                modalOccludedActive -> 750L
+                                needsFollowUpCheck -> 45L
+                                gameTracker.position.isGameOver() -> 380L
+                                else -> 60L
+                            }
+                        } else if (isGameOver) {
+                            if (!gotFreshImage && (now - lastAutoProbeMs) >= 1100L) {
+                                lastAutoProbeMs = now
+                                requestCompositorNudge()
+                            }
+                            nextDelay = 380L
                         } else if (now - staticSinceMs > 2000L) {
                             nextDelay = 100L
                         }
@@ -643,8 +865,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
         releaseLatestFrameBitmap()
         if (orientationFlipped) {
             detectedNormRect = null
+            cachedDetectedRegion = null
             hasValidBoardSync = false
-            resetLiveTrackingCache()
+            modalOccludedActive = false
+            resetLiveTrackingCache(clearEvaluatedThumb = true)
         }
 
         val oldReader = imageReader
@@ -666,9 +890,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
         return true
     }
 
-    private fun resetLiveTrackingCache() {
+    private fun resetLiveTrackingCache(clearEvaluatedThumb: Boolean = true) {
         prevFrameThumb = null
-        lastEvaluatedThumb = null
+        if (clearEvaluatedThumb) {
+            lastEvaluatedThumb = null
+        }
+        holdingPieceSinceMs = 0L
+        premoveQueuedSinceMs = 0L
         needsFollowUpCheck = false
         arrowsTemporarilySuppressed = false
         arrowSuppressedOnceForCurrentMove = false
@@ -679,6 +907,70 @@ class LiveAnalyzerService : Service(), SettingsListener {
         mainHandler.post {
             mainHandler.removeCallbacks(failsafeUnsuppressArrowsRunnable)
             boardOverlayView?.setArrowsSuppressed(false)
+        }
+    }
+
+    private fun getFramePixels(bmp: Bitmap): IntArray {
+        val needed = bmp.width * bmp.height
+        var buf = framePixelsBuffer
+        if (buf.size < needed) {
+            buf = IntArray(needed)
+            framePixelsBuffer = buf
+        }
+        bmp.getPixels(buf, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+        return buf
+    }
+
+    private fun currentRegionForFrame(w: Int, h: Int): BoardDetector.DetectedRegion? {
+        val norm = detectedNormRect ?: return null
+        val left = (norm.left * w).roundToInt().coerceIn(0, max(0, w - 1))
+        val top = (norm.top * h).roundToInt().coerceIn(0, max(0, h - 1))
+        val size = min((norm.width() * w).roundToInt(), (norm.height() * h).roundToInt()).coerceAtLeast(1)
+        val cached = cachedDetectedRegion
+        if (cached != null &&
+            abs(cached.left - left) <= 2 &&
+            abs(cached.top - top) <= 2 &&
+            abs(cached.size - size) <= 2
+        ) {
+            return cached
+        }
+        return BoardDetector.DetectedRegion(left, top, size, 1f).also { cachedDetectedRegion = it }
+    }
+
+    private fun enterModalOccludedState(curThumb: IntArray?) {
+        modalOccludedActive = true
+        engineReqGen.incrementAndGet()
+        stockfish.stopCurrentSearch()
+        currentSuggestions = emptyList()
+        currentArrowMask = null
+        pendingConfirmFen = null
+        needsFollowUpCheck = false
+        holdingPieceSinceMs = 0L
+        premoveQueuedSinceMs = 0L
+        rejectedWithArrowsCount = 0
+        consecutiveRejectedLiveFrames = 0
+        overlayBaselineRefreshAtMs = 0L
+        if (curThumb != null) {
+            lastEvaluatedThumb = curThumb
+        }
+        mainHandler.post {
+            restoreSuppressedArrowsIfUnchanged()
+            boardOverlayView?.updateDisplay(
+                suggestions = emptyList(),
+                evaluation = LiveStateRepository.current.analysis?.evaluation,
+                orientation = vision.orientation,
+                showArrows = settingsStore.settings.showOverlayArrows,
+                showEvalBar = settingsStore.settings.showOverlayEvalBar,
+                arrowOpacityPercent = settingsStore.settings.arrowOpacityPercent
+            )
+            LiveStateRepository.update {
+                it.copy(
+                    isModalOccluded = true,
+                    analysis = it.analysis?.copy(suggestions = emptyList()),
+                    statusMessage = "Ván cờ kết thúc / bị che — đang chờ ván mới…"
+                )
+            }
+            floatingHudView?.render(LiveStateRepository.current)
         }
     }
 
@@ -712,7 +1004,15 @@ class LiveAnalyzerService : Service(), SettingsListener {
      * or Android 14 single-app projection goes blank, causing SurfaceFlinger to deliver
      * an all-black (#000000) VirtualDisplay frame outside our own FloatingHudView region.
      */
+    /**
+     * Temporarily disabled per user direction ("tắt tạm thời rồi nghiên cứu sau") to eliminate
+     * false-positive black-screen / modal-occlusion pauses during Bot & Dark-Mode games.
+     */
+    private val enableBlackFrameDetector = false
+    private val enableModalOcclusionPause = false
+
     private fun isFrameBlackedOut(bmp: Bitmap): Boolean {
+        if (!enableBlackFrameDetector) return false
         val bw = bmp.width
         val bh = bmp.height
         if (bw < 64 || bh < 64) return false
@@ -793,19 +1093,40 @@ class LiveAnalyzerService : Service(), SettingsListener {
             val prevWhiteToMove = gameTracker.position.whiteToMove
             val wasSynced = hasValidBoardSync
 
-            resetLiveTrackingCache()
+            // Do NOT clear lastEvaluatedThumb before sync succeeds!
+            resetLiveTrackingCache(clearEvaluatedThumb = false)
             val frameBlack = isFrameBlackedOut(bmp)
             recordBlackFrameObservation(frameBlack)
-            val rect = if (frameBlack) null else resolveBoardRect(bmp)
-            if (rect == null) {
+            val pixels = if (frameBlack) null else getFramePixels(bmp)
+            val detected = if (pixels != null) BoardDetector.locateBoard(pixels, bmp.width, bmp.height) else null
+            if (detected == null || detected.size < 80 || pixels == null) {
                 hasValidBoardSync = false
+                modalOccludedActive = false
                 detectedNormRect = null
+                cachedDetectedRegion = null
+                engineReqGen.incrementAndGet()
+                stockfish.stopCurrentSearch()
+                currentSuggestions = emptyList()
+                currentArrowMask = null
+                lastFailedProbeThumb = extractFullFrameThumb48(bmp)
                 val blocked = frameBlack || LiveStateRepository.current.isProtectedBlackFrame
                 mainHandler.post {
                     restoreOverlaysAfterSync()
+                    boardOverlayView?.setBoardNormRect(null)
+                    boardOverlayView?.updateDisplay(
+                        suggestions = emptyList(),
+                        evaluation = null,
+                        orientation = vision.orientation,
+                        showArrows = settingsStore.settings.showOverlayArrows,
+                        showEvalBar = false,
+                        arrowOpacityPercent = settingsStore.settings.arrowOpacityPercent
+                    )
                     LiveStateRepository.update {
                         it.copy(
+                            boardNormRect = null,
+                            isModalOccluded = false,
                             isProtectedBlackFrame = blocked,
+                            analysis = null,
                             statusMessage = if (blocked) {
                                 "App cờ chặn quay màn hình — bấm 🌐 Mở Web Cờ"
                             } else {
@@ -818,15 +1139,32 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 return
             }
 
+            lastFailedProbeThumb = null
+            cachedDetectedRegion = detected
             val norm = NormalizedRect(
-                rect.left.toFloat() / bmp.width,
-                rect.top.toFloat() / bmp.height,
-                rect.right.toFloat() / bmp.width,
-                rect.bottom.toFloat() / bmp.height
+                detected.left.toFloat() / bmp.width,
+                detected.top.toFloat() / bmp.height,
+                (detected.left + detected.size).toFloat() / bmp.width,
+                (detected.top + detected.size).toFloat() / bmp.height
             )
             detectedNormRect = norm
 
-            val canonical = vision.cropAndCanonicalize(bmp, rect)
+            if (enableModalOcclusionPause && BoardDetector.isCenterModalOccluded(pixels, bmp.width, bmp.height, detected)) {
+                hasValidBoardSync = true
+                mainHandler.post { boardOverlayView?.setBoardNormRect(norm) }
+                enterModalOccludedState(extractBoardThumb48(bmp, norm))
+                return
+            }
+            modalOccludedActive = false
+
+            val canonical = vision.cropAndCanonicalize(
+                pixels,
+                bmp.width,
+                bmp.height,
+                detected.left,
+                detected.top,
+                detected.size
+            )
             val opening = vision.inferOpeningPosition(canonical, maxPlies = 5, arrowMask = null)
 
             if (opening != null) {
@@ -834,7 +1172,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 vision.calibrate(canonical, pos.boardFen(), opening.orientation, arrowMask = null)
                 gameTracker.reset(pos, opening.movesUci.lastOrNull())
                 hasValidBoardSync = true
-                lastEvaluatedThumb = extractBoardThumb48(bmp)
+                lastEvaluatedThumb = extractBoardThumb48(bmp, norm)
                 val statusMsg = if (opening.movesUci.isEmpty()) {
                     "Đã đồng bộ bàn đầu · Tự học bộ cờ"
                 } else {
@@ -845,9 +1183,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 return
             }
 
-            // Mid-game 100% auto sync: auto-select learned/built-in theme + auto-detect White/Black orientation
-            vision.selectBestTheme(canonical, arrowMask = null, keepOrientation = false)
-            var rec = vision.recognize(canonical, arrowMask = null)
+            // Mid-game 100% auto sync: preserve current Black/White side when auto-resyncing mid-game
+            val preferredOri = if (wasSynced && !isManualUserSync) vision.orientation else null
+            var rec = vision.recognizeBestOrientation(canonical, null, preferredOri)
             val reconciled = gameTracker.reconcilePiecePlacement(
                 observedBoardFen = rec.boardFen,
                 highlightedSquares = rec.highlightedPair,
@@ -864,7 +1202,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 reconciled.outcome != GameStateTracker.Outcome.ADVANCED
             } else {
                 if (reconciled.outcome == GameStateTracker.Outcome.UNCHANGED) {
-                    gameTracker.correctTurnFromHighlight(rec.highlightedPair)
+                    gameTracker.correctTurnFromHighlight(rec.highlightedPair, rec.singleHighlightSquare)
                     false
                 } else {
                     reconciled.outcome != GameStateTracker.Outcome.ADVANCED
@@ -872,8 +1210,10 @@ class LiveAnalyzerService : Service(), SettingsListener {
             }
 
             if (!needFullResync) {
-                gameTracker.correctTurnFromHighlight(rec.highlightedPair)
+                gameTracker.correctTurnFromHighlight(rec.highlightedPair, rec.singleHighlightSquare)
             } else {
+                var obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
+                var geoHl = if (obsPos != null) inferGeometricHighlightMove(obsPos, rec.highlightedPair) else null
                 var inferredTurn = resolveSyncTurn(
                     boardFen = rec.boardFen,
                     hl = rec.highlightedPair,
@@ -882,14 +1222,20 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     prevWhiteToMove = prevWhiteToMove,
                     wasSynced = wasSynced
                 )
-                var lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-                var synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
+                var synced = gameTracker.resyncPiecePlacement(
+                    rec.boardFen,
+                    inferredTurn,
+                    geoHl?.first,
+                    geoHl == null
+                )
 
                 // Automatic opposite-orientation fallback for sparse endgames
                 if (!synced) {
                     val altOri = if (vision.orientation == "white") "black" else "white"
                     vision.orientation = altOri
                     rec = vision.recognize(canonical, arrowMask = null)
+                    obsPos = ChessPosition.fromFen("${rec.boardFen} w - - 0 1")
+                    geoHl = if (obsPos != null) inferGeometricHighlightMove(obsPos, rec.highlightedPair) else null
                     inferredTurn = resolveSyncTurn(
                         boardFen = rec.boardFen,
                         hl = rec.highlightedPair,
@@ -898,29 +1244,48 @@ class LiveAnalyzerService : Service(), SettingsListener {
                         prevWhiteToMove = prevWhiteToMove,
                         wasSynced = wasSynced
                     )
-                    lm = inferGeometricHighlightMoveUci(rec.boardFen, rec.highlightedPair)
-                    synced = gameTracker.resyncPiecePlacement(rec.boardFen, inferredTurn, lm)
+                    synced = gameTracker.resyncPiecePlacement(
+                        rec.boardFen,
+                        inferredTurn,
+                        geoHl?.first,
+                        geoHl == null
+                    )
                 }
 
                 if (!synced) {
                     hasValidBoardSync = false
+                    engineReqGen.incrementAndGet()
+                    stockfish.stopCurrentSearch()
+                    currentSuggestions = emptyList()
+                    currentArrowMask = null
+                    lastFailedProbeThumb = extractFullFrameThumb48(bmp)
                     mainHandler.post {
                         restoreOverlaysAfterSync()
+                        boardOverlayView?.setBoardNormRect(norm)
+                        boardOverlayView?.updateDisplay(
+                            suggestions = emptyList(),
+                            evaluation = null,
+                            orientation = vision.orientation,
+                            showArrows = settingsStore.settings.showOverlayArrows,
+                            showEvalBar = false,
+                            arrowOpacityPercent = settingsStore.settings.arrowOpacityPercent
+                        )
                         LiveStateRepository.update {
                             it.copy(
                                 boardNormRect = norm,
+                                isModalOccluded = false,
+                                analysis = null,
                                 learnedThemeCount = vision.learnedThemeCount,
                                 statusMessage = "Chưa rõ thế cờ — hãy mở bàn cờ rõ nét và bấm ↻"
                             )
                         }
-                        boardOverlayView?.setBoardNormRect(norm)
                         floatingHudView?.render(LiveStateRepository.current)
                     }
                     return
                 }
             }
             hasValidBoardSync = true
-            lastEvaluatedThumb = extractBoardThumb48(bmp)
+            lastEvaluatedThumb = extractBoardThumb48(bmp, norm)
             val syncLabel = if (isManualUserSync) {
                 "Đã đồng bộ lại (${if (gameTracker.position.whiteToMove) "Lượt Trắng" else "Lượt Đen"})"
             } else {
@@ -936,15 +1301,32 @@ class LiveAnalyzerService : Service(), SettingsListener {
     private fun handleLiveFrame(bmp: Bitmap, curThumb: IntArray, nowMs: Long) {
         lastHeartbeatMs = nowMs
         val norm = detectedNormRect ?: return
-        val rect = Rect(
-            (norm.left * bmp.width).roundToInt().coerceIn(0, bmp.width - 1),
-            (norm.top * bmp.height).roundToInt().coerceIn(0, bmp.height - 1),
-            (norm.right * bmp.width).roundToInt().coerceIn(1, bmp.width),
-            (norm.bottom * bmp.height).roundToInt().coerceIn(1, bmp.height)
-        )
-        if (rect.width() < 64 || rect.height() < 64) return
+        val region = currentRegionForFrame(bmp.width, bmp.height) ?: return
+        if (region.size < 64) return
 
-        val canonical = vision.cropAndCanonicalize(bmp, rect)
+        val pixels = getFramePixels(bmp)
+        if (enableModalOcclusionPause && BoardDetector.isCenterModalOccluded(pixels, bmp.width, bmp.height, region)) {
+            enterModalOccludedState(curThumb)
+            return
+        }
+
+        liveFrameVerifyCounter++
+        if (liveFrameVerifyCounter % 8 == 0) {
+            if (!BoardDetector.verifyCachedRegion(pixels, bmp.width, bmp.height, region)) {
+                cachedDetectedRegion = null
+                triggerCleanSync(130L)
+                return
+            }
+        }
+
+        val canonical = vision.cropAndCanonicalize(
+            pixels,
+            bmp.width,
+            bmp.height,
+            region.left,
+            region.top,
+            region.size
+        )
         val activeMask = if (arrowsTemporarilySuppressed) null else currentArrowMask
         val rec = vision.recognize(canonical, activeMask)
 
@@ -968,31 +1350,67 @@ class LiveAnalyzerService : Service(), SettingsListener {
             allowFuzzyOrMultiPlyCommit = secondConfirmReady
         )
 
-        if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-            res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-        ) {
+        if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE) {
+            premoveQueuedSinceMs = 0L
+            if (holdingPieceSinceMs == 0L) {
+                holdingPieceSinceMs = nowMs
+            }
+            if (nowMs - holdingPieceSinceMs <= 850L) {
+                // NEVER set lastEvaluatedThumb = curThumb on HOLDING_PIECE!
+                pendingConfirmFen = null
+                rejectedWithArrowsCount = 0
+                consecutiveRejectedLiveFrames = 0
+                needsFollowUpCheck = true
+                if (arrowsTemporarilySuppressed) {
+                    restoreSuppressedArrowsIfUnchanged()
+                }
+                return
+            } else {
+                // Persistent > 850ms HOLDING_PIECE (e.g. post-capture misread 26...Qxd5): escalate!
+                res = GameStateTracker.ReconciliationResult(
+                    GameStateTracker.Outcome.REJECTED,
+                    gameTracker.position,
+                    detail = "Quá thời gian giữ quân (>850ms)"
+                )
+            }
+        } else {
+            holdingPieceSinceMs = 0L
+        }
+
+        if (res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED) {
+            if (premoveQueuedSinceMs == 0L) {
+                premoveQueuedSinceMs = nowMs
+            }
             pendingConfirmFen = null
             rejectedWithArrowsCount = 0
             consecutiveRejectedLiveFrames = 0
-            needsFollowUpCheck = false
-            lastEvaluatedThumb = curThumb
+            if (currentSuggestions.isNotEmpty() && !arrowsTemporarilySuppressed && !arrowSuppressedOnceForCurrentMove) {
+                arrowSuppressedOnceForCurrentMove = true
+                needsFollowUpCheck = true
+                suppressOverlayArrowsForCleanRead()
+                return
+            }
             if (arrowsTemporarilySuppressed) {
                 restoreSuppressedArrowsIfUnchanged()
                 overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
             }
-            if (res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED) {
-                mainHandler.post {
-                    LiveStateRepository.update {
-                        it.copy(statusMessage = "Đã đặt Premove · Chờ đối thủ đi")
-                    }
-                    floatingHudView?.render(LiveStateRepository.current)
+            if (nowMs - premoveQueuedSinceMs < 350L) {
+                needsFollowUpCheck = true
+            } else {
+                needsFollowUpCheck = false
+                lastEvaluatedThumb = curThumb
+            }
+            mainHandler.post {
+                LiveStateRepository.update {
+                    it.copy(statusMessage = "Đã đặt Premove · Chờ đối thủ đi")
                 }
+                floatingHudView?.render(LiveStateRepository.current)
             }
             return
         }
 
         if (res.outcome == GameStateTracker.Outcome.REJECTED && rec.occupiedBitboard != 0L) {
-            res = gameTracker.reconcileOccupancyAndColors(
+            val occRes = gameTracker.reconcileOccupancyAndColors(
                 whiteMask = rec.whiteBitboard,
                 blackMask = rec.blackBitboard,
                 highlightedSquares = rec.highlightedPair,
@@ -1001,21 +1419,43 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 maxMismatches = 1,
                 allowFuzzyOrMultiPlyCommit = secondConfirmReady
             )
-            if (res.outcome == GameStateTracker.Outcome.HOLDING_PIECE ||
-                res.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED
-            ) {
+            if (occRes.outcome == GameStateTracker.Outcome.HOLDING_PIECE) {
+                if (holdingPieceSinceMs == 0L) {
+                    holdingPieceSinceMs = nowMs
+                }
+                if (nowMs - holdingPieceSinceMs <= 850L) {
+                    pendingConfirmFen = null
+                    rejectedWithArrowsCount = 0
+                    consecutiveRejectedLiveFrames = 0
+                    needsFollowUpCheck = true
+                    if (arrowsTemporarilySuppressed) {
+                        restoreSuppressedArrowsIfUnchanged()
+                    }
+                    return
+                }
+            } else if (occRes.outcome == GameStateTracker.Outcome.PREMOVE_QUEUED) {
+                if (premoveQueuedSinceMs == 0L) {
+                    premoveQueuedSinceMs = nowMs
+                }
                 pendingConfirmFen = null
                 rejectedWithArrowsCount = 0
                 consecutiveRejectedLiveFrames = 0
-                needsFollowUpCheck = false
-                lastEvaluatedThumb = curThumb
                 if (arrowsTemporarilySuppressed) {
                     restoreSuppressedArrowsIfUnchanged()
                     overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
                 }
+                if (nowMs - premoveQueuedSinceMs < 350L) {
+                    needsFollowUpCheck = true
+                } else {
+                    needsFollowUpCheck = false
+                    lastEvaluatedThumb = curThumb
+                }
                 return
+            } else {
+                res = occRes
             }
         }
+        premoveQueuedSinceMs = 0L
 
         // Fast auto-switch when starting a new game or flipping colors early (even 32->32 pieces!)
         if (res.outcome == GameStateTracker.Outcome.REJECTED && obsCount >= 28) {
@@ -1028,10 +1468,13 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     vision.calibrate(canonical, newPos.boardFen(), possibleNewGame.orientation, arrowMask = activeMask)
                     gameTracker.reset(newPos, possibleNewGame.movesUci.lastOrNull())
                     pendingConfirmFen = null
+                    holdingPieceSinceMs = 0L
+                    premoveQueuedSinceMs = 0L
                     needsFollowUpCheck = false
                     arrowsTemporarilySuppressed = false
                     arrowSuppressedOnceForCurrentMove = false
                     rejectedWithArrowsCount = 0
+                    consecutiveRejectedLiveFrames = 0
                     lastEvaluatedThumb = curThumb
                     staticSinceMs = nowMs
                     publishPositionUpdate(norm, "Tự nhận ván mới (${if (possibleNewGame.orientation == "white") "Quân Trắng" else "Quân Đen"})")
@@ -1049,6 +1492,8 @@ class LiveAnalyzerService : Service(), SettingsListener {
             }
             res.outcome == GameStateTracker.Outcome.UNCHANGED -> {
                 pendingConfirmFen = null
+                holdingPieceSinceMs = 0L
+                premoveQueuedSinceMs = 0L
                 needsFollowUpCheck = false
                 rejectedWithArrowsCount = 0
                 consecutiveRejectedLiveFrames = 0
@@ -1058,14 +1503,16 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     restoreSuppressedArrowsIfUnchanged()
                     overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
                 }
-                // Desktop correct_turn_from_highlight: auto-fix stale turn if 2-square highlight proves otherwise
-                if (gameTracker.correctTurnFromHighlight(rec.highlightedPair)) {
+                // Auto-fix stale turn if 2-square or unambiguous single highlight proves otherwise
+                if (gameTracker.correctTurnFromHighlight(rec.highlightedPair, rec.singleHighlightSquare)) {
                     publishPositionUpdate(norm, "Đã tự chuẩn hoá lượt đi")
                     runEngineForCurrentPosition()
                 }
             }
             res.outcome == GameStateTracker.Outcome.ADVANCED -> {
                 pendingConfirmFen = null
+                holdingPieceSinceMs = 0L
+                premoveQueuedSinceMs = 0L
                 needsFollowUpCheck = false
                 arrowsTemporarilySuppressed = false
                 arrowSuppressedOnceForCurrentMove = false
@@ -1088,8 +1535,21 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     recordBlackFrameObservation(true)
                     hasValidBoardSync = false
                     detectedNormRect = null
+                    cachedDetectedRegion = null
+                    currentSuggestions = emptyList()
+                    currentArrowMask = null
                     mainHandler.post {
                         boardOverlayView?.setBoardNormRect(null)
+                    }
+                    return
+                }
+
+                if (!BoardDetector.verifyCachedRegion(pixels, bmp.width, bmp.height, region)) {
+                    if (enableModalOcclusionPause && BoardDetector.isCenterModalOccluded(pixels, bmp.width, bmp.height, region)) {
+                        enterModalOccludedState(curThumb)
+                    } else {
+                        cachedDetectedRegion = null
+                        triggerCleanSync(130L)
                     }
                     return
                 }
@@ -1106,18 +1566,12 @@ class LiveAnalyzerService : Service(), SettingsListener {
                         rejectedWithArrowsCount = 0
                         suppressOverlayArrowsForCleanRead()
                     }
-                } else if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs) ||
-                    consecutiveRejectedLiveFrames >= 7
-                ) {
+                } else if (gameTracker.shouldAutoResync(rec.boardFen, isPlausible, nowMs)) {
                     consecutiveRejectedLiveFrames = 0
                     triggerCleanSync(130L)
                 }
             }
         }
-    }
-
-    private fun resolveBoardRect(bmp: Bitmap): Rect? {
-        return BoardDetector.locateBoard(bmp)?.toRect()
     }
 
     private fun inferGeometricHighlightMove(pos: ChessPosition, hl: Pair<Int, Int>?): Pair<String, Boolean>? {
@@ -1133,11 +1587,6 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val uci = "${ChessPosition.squareName(src)}${ChessPosition.squareName(dst)}"
         val nextWhiteToMove = !movedPiece.isUpperCase()
         return uci to nextWhiteToMove
-    }
-
-    private fun inferGeometricHighlightMoveUci(boardFen: String, hl: Pair<Int, Int>?): String? {
-        val pos = ChessPosition.fromFen("$boardFen w - - 0 1") ?: return null
-        return inferGeometricHighlightMove(pos, hl)?.first
     }
 
     private fun resolveSyncTurn(
@@ -1173,6 +1622,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun publishPositionUpdate(norm: NormalizedRect, statusMsg: String) {
+        modalOccludedActive = false
         val pos = gameTracker.position
         val checkSq = if (pos.isInCheck(pos.whiteToMove)) {
             val k = pos.kingSquare(pos.whiteToMove)
@@ -1195,6 +1645,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
             floatingHudView?.avoidBoardOverlap(norm, realScreenH)
             LiveStateRepository.update {
                 it.copy(
+                    isModalOccluded = false,
                     fen = pos.toFen(),
                     boardFen = pos.boardFen(),
                     orientation = vision.orientation,
@@ -1211,10 +1662,61 @@ class LiveAnalyzerService : Service(), SettingsListener {
         }
     }
 
+    private data class SmartPremove(
+        val uci: String,
+        val san: String,
+        val reason: String
+    )
+
     private fun runEngineForCurrentPosition() {
         val pos = gameTracker.position
         val expectedFen = pos.toFen()
         val cfg = settingsStore.settings
+
+        if (pos.isGameOver()) {
+            engineReqGen.incrementAndGet()
+            stockfish.stopCurrentSearch()
+            val termEval = if (pos.isInCheck()) {
+                EvalScore(EvalType.MATE, if (pos.whiteToMove) -1 else 1)
+            } else {
+                EvalScore(EvalType.CP, 0)
+            }
+            val snap = AnalysisSnapshot(
+                fen = expectedFen,
+                bestMove = null,
+                bestSan = null,
+                evaluation = termEval,
+                depth = 0,
+                suggestions = emptyList()
+            )
+            currentSuggestions = emptyList()
+            currentArrowMask = null
+            mainHandler.post {
+                if (gameTracker.position.toFen() != expectedFen) return@post
+                boardOverlayView?.updateDisplay(
+                    suggestions = emptyList(),
+                    evaluation = termEval,
+                    orientation = vision.orientation,
+                    showArrows = cfg.showOverlayArrows,
+                    showEvalBar = cfg.showOverlayEvalBar,
+                    arrowOpacityPercent = cfg.arrowOpacityPercent
+                )
+                LiveStateRepository.update {
+                    it.copy(
+                        analysis = snap,
+                        statusMessage = if (pos.isCheckmate()) {
+                            "Chiếu hết · Đang chờ ván mới…"
+                        } else {
+                            "Hoà cờ · Đang chờ ván mới…"
+                        }
+                    )
+                }
+                floatingHudView?.render(LiveStateRepository.current)
+            }
+            return
+        }
+
+        val myGen = engineReqGen.incrementAndGet()
         val playerIsWhite = vision.orientation == "white"
         val isPlayerTurn = pos.whiteToMove == playerIsWhite
 
@@ -1223,7 +1725,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
         val multipv = if (isPlayerTurn) cfg.moveCount else 1
 
         stockfish.analyzeAsync(pos, movetime, multipv, cfg.elo) { rawSnap ->
-            if (gameTracker.position.toFen() != expectedFen) return@analyzeAsync
+            if (myGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+                return@analyzeAsync
+            }
 
             val finalSnap: AnalysisSnapshot = if (isPlayerTurn) {
                 val withOpening = if (openingKey.isNotEmpty()) {
@@ -1239,20 +1743,23 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 )
             } else {
                 // Opponent's turn: keep EvalBar live + check for smart Premove!
-                val premove = computeSmartPremove(pos, cfg.elo)
+                val premove = computeSmartPremove(pos, cfg.elo, myGen, expectedFen)
+                if (myGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+                    return@analyzeAsync
+                }
                 val premoveList = if (premove != null) {
                     listOf(
                         MoveSuggestion(
-                            move = premove.first,
-                            san = premove.first,
+                            move = premove.uci,
+                            san = premove.san,
                             category = MoveCategory.PREMOVE,
-                            reason = premove.second
+                            reason = premove.reason
                         )
                     )
                 } else emptyList()
                 rawSnap.copy(
-                    bestMove = premove?.first ?: "Chờ đối thủ",
-                    bestSan = premove?.first ?: "Chờ đối thủ",
+                    bestMove = premove?.uci ?: "Chờ đối thủ",
+                    bestSan = premove?.san ?: "Chờ đối thủ",
                     suggestions = premoveList,
                     isPremove = premove != null
                 )
@@ -1267,7 +1774,9 @@ class LiveAnalyzerService : Service(), SettingsListener {
             )
 
             mainHandler.post {
-                if (gameTracker.position.toFen() != expectedFen) return@post
+                if (myGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+                    return@post
+                }
                 boardOverlayView?.updateDisplay(
                     suggestions = finalSnap.suggestions,
                     evaluation = finalSnap.evaluation,
@@ -1280,8 +1789,11 @@ class LiveAnalyzerService : Service(), SettingsListener {
                     overlayBaselineRefreshAtMs = System.currentTimeMillis() + 115L
                 }
                 LiveStateRepository.update {
-                    val topReason = finalSnap.suggestions.firstOrNull()?.reason.orEmpty()
-                    val moveTxt = finalSnap.bestSan ?: finalSnap.bestMove ?: "-"
+                    val topSuggestion = finalSnap.suggestions.firstOrNull()
+                    val topReason = topSuggestion?.reason.orEmpty()
+                    val promoVi = topSuggestion?.promotionVietnameseLabel()
+                    val baseMoveTxt = finalSnap.bestSan ?: finalSnap.bestMove ?: "-"
+                    val moveTxt = if (promoVi != null) "$baseMoveTxt ($promoVi)" else baseMoveTxt
                     it.copy(
                         analysis = finalSnap,
                         statusMessage = if (isPlayerTurn) {
@@ -1291,7 +1803,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                                 else -> "Gợi ý: $moveTxt"
                             }
                         } else if (finalSnap.isPremove) {
-                            finalSnap.suggestions.firstOrNull()?.reason ?: "Premove sẵn sàng"
+                            topReason.ifEmpty { "Premove sẵn sàng" }
                         } else {
                             "Lượt đối thủ · Đang theo dõi"
                         }
@@ -1302,22 +1814,66 @@ class LiveAnalyzerService : Service(), SettingsListener {
         }
     }
 
-    private fun computeSmartPremove(pos: ChessPosition, elo: Int?): Pair<String, String>? {
+    private fun computeSmartPremove(
+        pos: ChessPosition,
+        elo: Int?,
+        reqGen: Long,
+        expectedFen: String
+    ): SmartPremove? {
+        if (reqGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+            return null
+        }
         val replies = pos.legalMoves()
+        if (replies.isEmpty()) return null
         if (replies.size == 1) {
             val only = replies[0]
             val after = pos.applyMove(only)
             if (after.isGameOver()) return null
             val res = stockfish.analyzeSync(after, movetimeMs = 150, multipv = 1, elo = elo)
+            if (reqGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+                return null
+            }
             val bm = res.bestMove ?: return null
             val mv = after.parseUciMove(bm) ?: return null
-            return bm to "Premove ${after.toSan(mv)} · đối thủ chỉ có ${pos.toSan(only)}"
+            val san = after.toSan(mv)
+            return SmartPremove(
+                uci = bm,
+                san = san,
+                reason = "Premove $san · đối thủ chỉ có ${pos.toSan(only)}"
+            )
         }
-        return MoveQualityClassifier.findMatingPremove(pos)
+        val mating = MoveQualityClassifier.findMatingPremove(pos) ?: return null
+        if (reqGen != engineReqGen.get() || modalOccludedActive || gameTracker.position.toFen() != expectedFen) {
+            return null
+        }
+        val sampleAfter = pos.applyMove(replies[0])
+        val mv = sampleAfter.parseUciMove(mating.first)
+        val san = if (mv != null) sampleAfter.toSan(mv) else mating.first
+        return SmartPremove(
+            uci = mating.first,
+            san = san,
+            reason = mating.second
+        )
     }
 
-    private fun extractBoardThumb48(bmp: Bitmap): IntArray? {
-        val norm = detectedNormRect ?: return null
+    private fun extractFullFrameThumb48(bmp: Bitmap): IntArray? {
+        if (bmp.width < 32 || bmp.height < 32) return null
+        val thumbSize = 48
+        val small = IntArray(thumbSize * thumbSize)
+        val stepX = bmp.width.toFloat() / thumbSize
+        val stepY = bmp.height.toFloat() / thumbSize
+        for (y in 0 until thumbSize) {
+            val py = ((y + 0.5f) * stepY).toInt().coerceIn(0, bmp.height - 1)
+            for (x in 0 until thumbSize) {
+                val px = ((x + 0.5f) * stepX).toInt().coerceIn(0, bmp.width - 1)
+                small[y * thumbSize + x] = bmp.getPixel(px, py)
+            }
+        }
+        return small
+    }
+
+    private fun extractBoardThumb48(bmp: Bitmap, overrideNorm: NormalizedRect? = null): IntArray? {
+        val norm = overrideNorm ?: detectedNormRect ?: return null
         val thumbSize = 48
         val rect = Rect(
             (norm.left * bmp.width).roundToInt().coerceIn(0, bmp.width - 1),
@@ -1389,23 +1945,91 @@ class LiveAnalyzerService : Service(), SettingsListener {
     }
 
     private fun stopCaptureOnly() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        imageReader?.close()
-        imageReader = null
-        mediaProjection?.stop()
+        val proj = mediaProjection
         mediaProjection = null
-        captureThread?.quitSafely()
+        val cb = projectionCallback
+        projectionCallback = null
+        val vd = virtualDisplay
+        virtualDisplay = null
+        val reader = imageReader
+        imageReader = null
+        val thread = captureThread
         captureThread = null
+        val handler = captureHandler
         captureHandler = null
-        releaseLatestFrameBitmap()
+
+        if (proj != null && cb != null) {
+            try {
+                proj.unregisterCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            vd?.release()
+        } catch (_: Exception) {
+        }
+        try {
+            proj?.stop()
+        } catch (_: Exception) {
+        }
+
+        // Close ImageReader and recycle latestFrameBitmap on captureHandler BEFORE quitSafely()
+        // so JNI surfaces/bitmaps are never torn down concurrently across threads.
+        if (thread != null && thread.isAlive && handler != null) {
+            if (Looper.myLooper() == thread.looper) {
+                handler.removeCallbacksAndMessages(null)
+                try {
+                    reader?.close()
+                } catch (_: Exception) {
+                }
+                releaseLatestFrameBitmap()
+                thread.quitSafely()
+            } else {
+                handler.removeCallbacksAndMessages(null)
+                val latch = CountDownLatch(1)
+                val posted = handler.post {
+                    try {
+                        reader?.close()
+                    } catch (_: Exception) {
+                    }
+                    releaseLatestFrameBitmap()
+                    thread.quitSafely()
+                    latch.countDown()
+                }
+                if (posted) {
+                    try {
+                        latch.await(200L, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                    }
+                } else {
+                    try {
+                        reader?.close()
+                    } catch (_: Exception) {
+                    }
+                    releaseLatestFrameBitmap()
+                    thread.quitSafely()
+                }
+            }
+        } else {
+            try {
+                reader?.close()
+            } catch (_: Exception) {
+            }
+            releaseLatestFrameBitmap()
+            thread?.quitSafely()
+        }
     }
 
     override fun onDestroy() {
         serviceAlive = false
         instance = null
+        engineReqGen.incrementAndGet()
         LiveStateRepository.onMainActivityVisibilityChanged = null
-        displayManager?.unregisterDisplayListener(displayListener)
+        LiveStateRepository.removeThemeClearListener(themeClearListener)
+        try {
+            displayManager?.unregisterDisplayListener(displayListener)
+        } catch (_: Exception) {
+        }
         mainHandler.removeCallbacksAndMessages(null)
         settingsStore.removeListener(this)
         stopCaptureOnly()
@@ -1422,6 +2046,7 @@ class LiveAnalyzerService : Service(), SettingsListener {
                 serviceRunning = false,
                 hasProjection = false,
                 isProtectedBlackFrame = false,
+                isModalOccluded = false,
                 statusMessage = "Đã dừng theo dõi trực tiếp"
             )
         }

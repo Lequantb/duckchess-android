@@ -13,6 +13,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -74,11 +75,13 @@ class WebViewStockfishEngine(private val context: Context) {
             return false
         }
 
-        // Wait for __booted__ from engine-worker.html
-        val deadline = System.currentTimeMillis() + 7000L
+        // Stage 1: Wait for __booted__ from engine-worker.html (5500ms)
+        val bootDeadline = System.currentTimeMillis() + 5500L
         var booted = false
-        while (System.currentTimeMillis() < deadline) {
-            val line = pollLine(300L) ?: continue
+        while (System.currentTimeMillis() < bootDeadline) {
+            val waitMs = (bootDeadline - System.currentTimeMillis()).coerceIn(1L, 250L)
+            val line = pollLine(waitMs) ?: continue
+            if (line.startsWith("__error__:")) break
             if (line == "__booted__") {
                 booted = true
                 break
@@ -91,10 +94,14 @@ class WebViewStockfishEngine(private val context: Context) {
             return false
         }
 
+        // Stage 2: Wait for uciok (4000ms)
         sendCommand("uci")
+        val uciDeadline = System.currentTimeMillis() + 4000L
         var gotUciOk = false
-        while (System.currentTimeMillis() < deadline) {
-            val line = pollLine(400L) ?: continue
+        while (System.currentTimeMillis() < uciDeadline) {
+            val waitMs = (uciDeadline - System.currentTimeMillis()).coerceIn(1L, 250L)
+            val line = pollLine(waitMs) ?: continue
+            if (line.startsWith("__error__:")) break
             if (line.trim() == "uciok") {
                 gotUciOk = true
                 break
@@ -107,11 +114,25 @@ class WebViewStockfishEngine(private val context: Context) {
             return false
         }
 
+        // Stage 3: Configure Hash and wait for readyok (3000ms)
         sendCommand("setoption name Hash value 16")
         sendCommand("isready")
-        while (System.currentTimeMillis() < deadline) {
-            val line = pollLine(400L) ?: continue
-            if (line.trim() == "readyok") break
+        val readyDeadline = System.currentTimeMillis() + 3000L
+        var gotReadyOk = false
+        while (System.currentTimeMillis() < readyDeadline) {
+            val waitMs = (readyDeadline - System.currentTimeMillis()).coerceIn(1L, 250L)
+            val line = pollLine(waitMs) ?: continue
+            if (line.startsWith("__error__:")) break
+            if (line.trim() == "readyok") {
+                gotReadyOk = true
+                break
+            }
+        }
+        if (!gotReadyOk) {
+            bootFailures++
+            if (bootFailures >= 3) permanentlyFailed = true
+            destroy()
+            return false
         }
         bootFailures = 0
         started = true
@@ -120,13 +141,21 @@ class WebViewStockfishEngine(private val context: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebViewInternal() {
+        WebView.setWebContentsDebuggingEnabled(false)
         val wv = WebView(context.applicationContext)
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = false
+            saveFormData = false
+            @Suppress("DEPRECATION")
+            savePassword = false
             cacheMode = WebSettings.LOAD_NO_CACHE
             allowFileAccess = false
             allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
         }
         wv.addJavascriptInterface(object {
             @JavascriptInterface
@@ -145,12 +174,25 @@ class WebViewStockfishEngine(private val context: Context) {
         }, "DuckEngineBridge")
 
         wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                // Air-gapped Stockfish worker: block all external navigation
+                return true
+            }
+
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                val url = request?.url ?: return null
-                if (url.host != "duckchess.local") return null
+                val forbidden = WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    403,
+                    "Forbidden",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0))
+                )
+                val url = request?.url ?: return forbidden
+                if (url.scheme != "https" || url.host != "duckchess.local") return forbidden
                 val name = url.lastPathSegment ?: "engine-worker.html"
                 val allowed = setOf("engine-worker.html", "stockfish.wasm.js", "stockfish.wasm", "stockfish.js")
-                if (name !in allowed) return null
+                if (name !in allowed) return forbidden
 
                 return try {
                     val stream = context.assets.open("engine/$name")
