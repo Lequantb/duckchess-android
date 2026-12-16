@@ -1,0 +1,19 @@
+name: Build APK ban co danh so
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/*.apk duckchess-so-o.apk
+          gh release create so-o-${{ github.run_number }} duckchess-so-o.apk --repo "$GITHUB_REPOSITORY" --title "DuckChess so o ${{ github.run_number }}" --notes "Ban debug"
