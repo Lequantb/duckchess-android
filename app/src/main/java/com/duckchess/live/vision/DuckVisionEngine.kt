@@ -92,7 +92,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         val ch = boardRect.height().coerceIn(1, bitmap.height - top)
         val raw = IntArray(cw * ch)
         bitmap.getPixels(raw, 0, cw, left, top, cw, ch)
-        return BoardDetector.resizeBox(raw, cw, ch, BOARD_SIZE, BOARD_SIZE)
+        return SquareNumberCleaner.clean(BoardDetector.resizeBox(raw, cw, ch, BOARD_SIZE, BOARD_SIZE))
     }
 
     fun cropAndCanonicalize(pixels: IntArray, w: Int, h: Int, left: Int, top: Int, size: Int): IntArray {
@@ -103,7 +103,7 @@ class DuckVisionEngine(private val themeBankFile: File? = null) {
         for (y in 0 until s) {
             System.arraycopy(pixels, (t + y) * w + l, cropped, y * s, s)
         }
-        return BoardDetector.resizeBox(cropped, s, s, BOARD_SIZE, BOARD_SIZE)
+        return SquareNumberCleaner.clean(BoardDetector.resizeBox(cropped, s, s, BOARD_SIZE, BOARD_SIZE))
     }
 
     /**
